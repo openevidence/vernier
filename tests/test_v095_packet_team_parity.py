@@ -1,17 +1,18 @@
-"""Exact bit-for-bit thread-count (1t/4t/16t) and repeated-run parity tests for v0.9.5 PacketTeam."""
+"""Exact bit-for-bit thread-count (1t/4t/16t) and repeated-run parity tests for v0.10.1 PacketTeam."""
 from __future__ import annotations
 
 import random
 from pathlib import Path
 import numpy as np
 from vernier import Vernier
+from vernier.chemistry import ChemistrySpec
 
 
 def _rand_dna(rng: random.Random, n: int) -> str:
     return "".join(rng.choices("ACGT", k=n))
 
 
-def test_v095_packet_team_exact_thread_and_repeat_parity(tmp_path: Path):
+def test_v0101_packet_team_exact_thread_and_repeat_parity(tmp_path: Path):
     """PacketTeam must produce bit-identical (0.0 max_dX, 0.0 max_dp) outputs across 1t, 4t, and 16t and repeated runs."""
     rng = random.Random(10101)
     exons = [_rand_dna(rng, 500) for _ in range(40)]
@@ -50,7 +51,7 @@ def test_v095_packet_team_exact_thread_and_repeat_parity(tmp_path: Path):
     ads = []
     for nt in (1, 4, 16, 4):
         v = Vernier.load_index(idx_path, n_threads=nt)
-        ads.append((nt, v.map_and_quantify([str(r1), str(r2)], protocol_strand="forward")))
+        ads.append((nt, v.map_and_quantify([str(r1), str(r2)], chemistry=ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 26)), protocol_strand="forward")))
 
     ref_nt, ad0 = ads[0]
     assert ad0.n_obs >= 200

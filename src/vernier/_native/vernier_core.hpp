@@ -982,6 +982,7 @@ struct GeneRecord {
     int8_t strand = 1;
     bool is_multi_exon = false;
     std::vector<std::pair<uint64_t, uint64_t>> merged_exons;
+    bool is_ori_wrap = false;
 };
 
 struct TxRecord {
@@ -1145,22 +1146,33 @@ struct GTFModel {
         size_t nbins = static_cast<size_t>((genome_len >> BIN_SHIFT) + 2ULL);
         std::vector<uint32_t> bcnt(nbins, 0);
         bin_has_multi_exon.assign(nbins, 0);
+        auto for_gene_bins = [&](uint32_t gi, auto&& fn) {
+            const auto& g = genes[gi];
+            if (g.is_ori_wrap && !g.merged_exons.empty()) {
+                size_t last_b = nbins;
+                for (const auto& [es, ee] : g.merged_exons) {
+                    size_t b0 = static_cast<size_t>(es >> BIN_SHIFT);
+                    size_t b1 = std::min(nbins - 1, static_cast<size_t>(ee >> BIN_SHIFT));
+                    for (size_t b = b0; b <= b1; ++b) if (b != last_b) { fn(b); last_b = b; }
+                }
+            } else {
+                size_t b0 = static_cast<size_t>(g.start >> BIN_SHIFT);
+                size_t b1 = std::min(nbins - 1, static_cast<size_t>(g.end >> BIN_SHIFT));
+                for (size_t b = b0; b <= b1; ++b) fn(b);
+            }
+        };
         for (uint32_t gi = 0; gi < genes.size(); ++gi) {
-            size_t b0 = static_cast<size_t>(genes[gi].start >> BIN_SHIFT);
-            size_t b1 = std::min(nbins - 1, static_cast<size_t>(genes[gi].end >> BIN_SHIFT));
-            for (size_t b = b0; b <= b1; ++b) {
+            for_gene_bins(gi, [&](size_t b) {
                 bcnt[b]++;
                 if (genes[gi].is_multi_exon) bin_has_multi_exon[b] = 1;
-            }
+            });
         }
         bin_off.assign(nbins + 1, 0);
         for (size_t b = 0; b < nbins; ++b) bin_off[b + 1] = bin_off[b] + bcnt[b];
         bin_genes.resize(bin_off[nbins]);
         std::vector<uint32_t> bcur(bin_off.begin(), bin_off.begin() + nbins);
         for (uint32_t gi = 0; gi < genes.size(); ++gi) {
-            size_t b0 = static_cast<size_t>(genes[gi].start >> BIN_SHIFT);
-            size_t b1 = std::min(nbins - 1, static_cast<size_t>(genes[gi].end >> BIN_SHIFT));
-            for (size_t b = b0; b <= b1; ++b) bin_genes[bcur[b]++] = gi;
+            for_gene_bins(gi, [&](size_t b) { bin_genes[bcur[b]++] = gi; });
         }
 
         // Flat CSR gene->transcripts
@@ -1195,12 +1207,29 @@ struct GTFModel {
         gzbuffer(gz, 1 << 20);
 
         struct TxEx { uint64_t s, e; };
+        struct FallbackRec { uint32_t cid; int8_t strand; std::string gname; std::vector<TxEx> segs; };
         std::unordered_map<std::string, std::vector<TxEx>> tx_exons;
         std::unordered_map<std::string, std::tuple<uint32_t, int8_t, std::string>> tx_meta;
         std::unordered_map<std::string, GeneRecord> gene_map;
+        std::unordered_map<std::string, FallbackRec> cds_fb, gene_fb;
 
         std::vector<char> buf(1 << 20);
         std::string line;
+        auto add_rec = [&](std::unordered_map<std::string, std::vector<TxEx>>& tmap,
+                           std::unordered_map<std::string, std::tuple<uint32_t, int8_t, std::string>>& tmeta,
+                           std::unordered_map<std::string, GeneRecord>& gmap,
+                           const std::string& gid, const std::string& tid, const std::string& gname,
+                           uint32_t cid, int8_t strand, uint64_t s, uint64_t e) {
+            tmap[tid].push_back({s, e});
+            tmeta[tid] = {cid, strand, gid};
+            auto itg = gmap.find(gid);
+            if (itg == gmap.end()) gmap[gid] = {gid, gname, cid, s, e, strand, false, {{s, e}}};
+            else if (itg->second.chrom_idx == cid) {
+                itg->second.start = std::min(itg->second.start, s);
+                itg->second.end = std::max(itg->second.end, e);
+                itg->second.merged_exons.push_back({s, e});
+            }
+        };
         auto proc_line = [&]() {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty() || line[0] == '#') return;
@@ -1212,14 +1241,16 @@ struct GTFModel {
                 cols.push_back(line.substr(p0, p1 - p0));
                 p0 = p1 + 1;
             }
-            if (cols.size() < 8 || cols[2] != "exon") return;
+            if (cols.size() < 8) return;
+            const bool is_ex = (cols[2] == "exon"), is_cds = (cols[2] == "CDS"), is_gn = (cols[2] == "gene");
+            if (!is_ex && !is_cds && !is_gn) return;
             auto itc = genome.chrom_id.find(cols[0]);
             if (itc == genome.chrom_id.end()) return;
             uint32_t cid = itc->second;
-            uint64_t off = genome.chroms[cid].offset;
+            uint64_t off = genome.chroms[cid].offset, clen = genome.chroms[cid].length;
             uint64_t raw_s = std::stoull(cols[3]), raw_e = std::stoull(cols[4]);
-            if (raw_s == 0 || raw_e < raw_s || raw_e > genome.chroms[cid].length) return;
-            uint64_t s = off + (raw_s - 1ULL), e = off + raw_e;
+            if (raw_s == 0 || raw_e < raw_s || raw_s > clen) return;
+            if (is_ex && raw_e > clen) return;
             int8_t strand = (cols[6] == "-") ? -1 : 1;
             const std::string attrs = line.substr(p0);
             auto extract_attr = [&](const char* key) -> std::string {
@@ -1239,16 +1270,20 @@ struct GTFModel {
                 return "";
             };
             std::string gid = extract_attr("gene_id"), tid = extract_attr("transcript_id"), gname = extract_attr("gene_name");
-            if (gid.empty() || tid.empty()) return;
+            if (gid.empty() || (is_ex && tid.empty())) return;
+            if (gname.empty()) gname = extract_attr("gene");
             if (gname.empty()) gname = gid;
-            tx_exons[tid].push_back({s, e});
-            tx_meta[tid] = {cid, strand, gid};
-            auto itg = gene_map.find(gid);
-            if (itg == gene_map.end()) gene_map[gid] = {gid, gname, cid, s, e, strand, false, {{s, e}}};
-            else if (itg->second.chrom_idx == cid) {
-                itg->second.start = std::min(itg->second.start, s);
-                itg->second.end = std::max(itg->second.end, e);
-                itg->second.merged_exons.push_back({s, e});
+            uint64_t s1 = off + (raw_s - 1ULL), e1 = off + std::min(raw_e, clen);
+            if (is_ex) {
+                add_rec(tx_exons, tx_meta, gene_map, gid, tid, gname, cid, strand, s1, e1);
+            } else {
+                auto& fb = is_cds ? cds_fb : gene_fb;
+                auto& fr = fb[gid];
+                if (fr.segs.empty()) { fr.cid = cid; fr.strand = strand; fr.gname = gname; }
+                if (fr.cid == cid) {
+                    fr.segs.push_back({s1, e1});
+                    if (raw_e > clen && raw_e - clen < raw_s) fr.segs.push_back({off, off + (raw_e - clen)});
+                }
             }
         };
         int nr = 0;
@@ -1263,6 +1298,12 @@ struct GTFModel {
         gzclose(gz);
         if (bad) throw std::runtime_error("Corrupt or unreadable GTF stream: " + gtf_path);
         if (!line.empty()) proc_line();
+        for (auto* fb : {&cds_fb, &gene_fb}) {
+            for (const auto& [gid, fr] : *fb) {
+                if (gene_map.count(gid)) continue;
+                for (const auto& seg : fr.segs) add_rec(tx_exons, tx_meta, gene_map, gid, gid, fr.gname, fr.cid, fr.strand, seg.s, seg.e);
+            }
+        }
 
         genes.clear(); genes.reserve(gene_map.size());
         for (auto& kv : gene_map) {
@@ -1274,7 +1315,11 @@ struct GTFModel {
                 else m.push_back(iv);
             }
             ex.swap(m);
-            kv.second.is_multi_exon = (ex.size() >= 2);
+            uint64_t gc_off = genome.chroms[kv.second.chrom_idx].offset, gc_len = genome.chroms[kv.second.chrom_idx].length;
+            bool g_ori = (ex.size() == 2 && ex[0].first <= gc_off + 16 && ex[1].second + 16 >= gc_off + gc_len &&
+                          ex[1].first > ex[0].second && (ex[1].first - ex[0].second) * 2 > gc_len);
+            kv.second.is_ori_wrap = g_ori;
+            kv.second.is_multi_exon = (!g_ori && ex.size() >= 2);
             genes.push_back(std::move(kv.second));
         }
         std::sort(genes.begin(), genes.end(), [](const GeneRecord& a, const GeneRecord& b) {
@@ -1294,10 +1339,14 @@ struct GTFModel {
             tr.tx_id = tid; tr.gene_idx = gid_to_idx[gid]; tr.strand = strand;
             tr.start = exs.front().s; tr.end = exs.back().e;
             for (const auto& ex : exs) { tr.exons.push_back({ex.s, ex.e}); unique_exons.push_back({ex.s, ex.e}); }
-            if (exs.size() >= 2) genes[tr.gene_idx].is_multi_exon = true;
+            uint64_t c_off = genome.chroms[cid].offset, c_len = genome.chroms[cid].length;
+            bool is_ori_wrap = (exs.size() == 2 && exs[0].s <= c_off + 16 && exs[1].e + 16 >= c_off + c_len && exs[1].s > exs[0].e && (exs[1].s - exs[0].e) * 2 > c_len);
+            if (exs.size() >= 2 && !is_ori_wrap && !genes[tr.gene_idx].is_ori_wrap) genes[tr.gene_idx].is_multi_exon = true;
             transcripts.push_back(std::move(tr));
-            for (size_t i = 0; i + 1 < exs.size(); ++i) {
-                if (exs[i + 1].s > exs[i].e + 20) raw_edges.push_back({exs[i].e, exs[i + 1].s, strand});
+            if (!is_ori_wrap) {
+                for (size_t i = 0; i + 1 < exs.size(); ++i) {
+                    if (exs[i + 1].s > exs[i].e + 20) raw_edges.push_back({exs[i].e, exs[i + 1].s, strand});
+                }
             }
         }
         std::sort(transcripts.begin(), transcripts.end(), [](const TxRecord& a, const TxRecord& b) { return a.tx_id < b.tx_id; });
@@ -1351,6 +1400,8 @@ struct GTFModel {
         if (!intron_lens.empty()) {
             std::sort(intron_lens.begin(), intron_lens.end());
             p99_intron = intron_lens[static_cast<size_t>(0.99 * (intron_lens.size() - 1))];
+        } else {
+            p99_intron = 0;
         }
         compute_mean_annot_junc_bits(genome);
         build_aux_indices(genome.total_len);
@@ -1473,7 +1524,7 @@ struct GTFModel {
                     const uint64_t lo = std::max(blocks[b].second, ex[i].first), hi = std::min(blocks[b + 1].first, ex[i].second);
                     if (hi > lo) cost += hi - lo;
                 }
-                if (i + 1 == ex.size()) break;
+                if (i + 1 == ex.size() || genes[gi].is_ori_wrap) break;
                 const uint64_t d = ex[i].second, a = ex[i + 1].first;
                 if (d >= ge || a <= gs || a <= d) continue;
                 uint64_t in = 0;
@@ -1585,6 +1636,7 @@ struct GTFModel {
                                                [bs = bs](const std::pair<uint64_t, uint64_t>& e) { return e.second <= bs; });
                 for (; ex != g.merged_exons.end() && ex->first < be; ++ex) ex_ov += std::min(be, ex->second) - std::max(bs, ex->first);
             }
+            if (g.is_ori_wrap) tot_ov = ex_ov;
             if (tot_ov == 0) continue;
             uint64_t in_ov = tot_ov - ex_ov;
             best_ex_ov = std::max(best_ex_ov, ex_ov);
@@ -1658,7 +1710,7 @@ struct GTFModel {
             os.write(reinterpret_cast<const char*>(&g.start), 8);
             os.write(reinterpret_cast<const char*>(&g.end), 8);
             os.write(reinterpret_cast<const char*>(&g.strand), 1);
-            uint8_t me = g.is_multi_exon ? 1 : 0;
+            uint8_t me = static_cast<uint8_t>((g.is_multi_exon ? 1 : 0) | (g.is_ori_wrap ? 2 : 0));
             os.write(reinterpret_cast<const char*>(&me), 1);
             uint32_t nm = static_cast<uint32_t>(g.merged_exons.size());
             os.write(reinterpret_cast<const char*>(&nm), 4);
@@ -1706,7 +1758,7 @@ struct GTFModel {
             is.read(reinterpret_cast<char*>(&g.start), 8);
             is.read(reinterpret_cast<char*>(&g.end), 8);
             is.read(reinterpret_cast<char*>(&g.strand), 1);
-            is.read(reinterpret_cast<char*>(&me), 1); g.is_multi_exon = (me != 0);
+            is.read(reinterpret_cast<char*>(&me), 1); g.is_multi_exon = ((me & 1) != 0); g.is_ori_wrap = ((me & 2) != 0);
             if (!is.read(reinterpret_cast<char*>(&nm), 4) || nm > 1000000U) throw std::runtime_error("Corrupt exon count");
             g.merged_exons.resize(nm);
             if (nm) is.read(reinterpret_cast<char*>(g.merged_exons.data()), static_cast<std::streamsize>(size_t(nm) * 16ULL));
@@ -3452,7 +3504,7 @@ public:
         const bool filter = !scarce && (need > uint64_t(k) + 2U) && (out.size() + wk.reps.size() > 1);
         thread_local VfBins bins;
         if (filter) {
-            bins.init(genome.total_len, std::max<uint64_t>(500000ULL, gtf.p99_intron * 3ULL));
+            bins.init(genome.total_len, (gtf.p99_intron == 0) ? 1024ULL : std::max<uint64_t>(500000ULL, gtf.p99_intron * 3ULL));
             for (const Anchor& a : out) bins.add(a.rpos, uint32_t(a.len) + 2U);
             for (const SeedHit* h : wk.reps) for (uint32_t j = 0; j < h->loci.count; ++j) bins.add(h->loci[j], uint32_t(k) + 2U);
             bins.finish(static_cast<uint32_t>(std::min<uint64_t>(need, 0xFFFFFFFFULL)));
@@ -3752,7 +3804,7 @@ static inline double chain_anchors_arena(
     thread_local std::vector<int32_t> parent, child;
     dp.resize(n); parent.resize(n);
     if (max_chains > 1) { dp_rev.resize(n); child.resize(n); through.resize(n); }
-    const uint64_t max_intron = std::max<uint64_t>(500000ULL, gtf.p99_intron * 3ULL);
+    const uint64_t max_intron = (gtf.p99_intron == 0) ? 1024ULL : std::max<uint64_t>(500000ULL, gtf.p99_intron * 3ULL);
     const size_t n_chroms = genome.chroms.size();
     size_t cur_cid = 0;
     uint64_t cur_c_lo = n_chroms ? genome.chroms[0].offset : 0;
@@ -4859,7 +4911,7 @@ static inline void refine_chain_splice(
             }
         }
         const double max_junc_ub = LOG2_RHO_NOVEL + 14.0 + gtf.max_intron_per_base_logp - std::log2(denovo_shifts);
-        if (do_denovo && best_gain <= 0.0 && double(oh + 8) * sm.match + max_junc_ub > 0.0) {
+        if (do_denovo && scan_win > 0 && best_gain <= 0.0 && double(oh + 8) * sm.match + max_junc_ub > 0.0) {
             for (int sh = -8; sh <= 8; ++sh) {
                 int eff_oh = int(oh) + sh;
                 if (eff_oh < 4 || eff_oh > int(oh) + 8 || eff_oh >= int(qlen)) continue;
@@ -4962,7 +5014,7 @@ static inline void refine_chain_splice(
         }
         // 2. PWM-gated rolling 12-bit de-novo scan
         const double max_junc_ub = LOG2_RHO_NOVEL + 14.0 + gtf.max_intron_per_base_logp - std::log2(denovo_shifts);
-        if (do_denovo && best_gain <= 0.0 && double(oh + 8) * sm.match + max_junc_ub > 0.0) {
+        if (do_denovo && scan_win > 0 && best_gain <= 0.0 && double(oh + 8) * sm.match + max_junc_ub > 0.0) {
             for (int sh = -8; sh <= 8; ++sh) {
                 int eff_qstart = int(bl.q1) + sh;
                 int eff_oh = int(qlen) - eff_qstart;

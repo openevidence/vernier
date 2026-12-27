@@ -120,16 +120,17 @@ def test_untrimmed_150bp_10x_5p_tss_cdna_does_not_steal_cb(tmp_path: Path):
     rng = random.Random(2026053)
     r1_p, r2_p = tmp_path / "untrimmed5p_R1.fastq", tmp_path / "untrimmed5p_R2.fastq"
     tso = "TTTCTTATATGGG"
-    # 12 clonal 5'-TSS cDNA sequences spanning [39,150] (> 36 bp unbounded cluster with stronger raw agreement than 200 cells!)
-    tss_clones = ["".join(rng.choices("ACGT", k=111)) for _ in range(12)]
+    # 12 transcripts whose 5' ends, all read from the same base on, span [39,150] and agree more strongly than 200 cells do
+    transcripts = ["".join(rng.choices("ACGT", k=1200)) for _ in range(12)]
     cells = ["".join(rng.choices("ACGT", k=16)) for _ in range(200)]
     with open(r1_p, "w") as f1, open(r2_p, "w") as f2:
         for idx in range(6000):
-            cb = cells[idx % len(cells)]
+            cb = rng.choice(cells)
             umi = "".join(rng.choices("ACGT", k=10))
-            tss = tss_clones[idx % len(tss_clones)]
-            r1 = cb + umi + tso + tss
-            r2 = "".join(rng.choices("ACGT", k=150))
+            tx = rng.choice(transcripts)
+            end = rng.randrange(300, 700)
+            r1 = cb + umi + tso + tx[:111]
+            r2 = tx[end - 150 : end][::-1].translate(str.maketrans("ACGT", "TGCA"))
             f1.write(f"@r{idx}\n{r1}\n+\n{'I'*len(r1)}\n")
             f2.write(f"@r{idx}\n{r2}\n+\n{'I'*len(r2)}\n")
     res = probe([str(r1_p), str(r2_p)])
@@ -173,8 +174,7 @@ def test_long_read_unresolved_and_no_cb_exit_3_never_pseudobulk(tmp_path: Path):
     ad_ok = v.map_and_quantify([lr_no_cb], allow_unbarcoded=True)
     assert ad_ok.n_obs == 1 and float(ad_ok.X.sum()) > 0
 
-    # Case B: Long-read cassette with adapter + poly-T at fixed distance but all-random segment (cb_len == 0)
-    # must raise UnresolvedChemistryError (subclass of ValueError, exit 3) instead of bare ValueError.
+    # Case B: Long-read cassette with adapter + poly-T at fixed distance but all-random segment (cb_len == 0): nothing is named.
     anc = "CTACACGACGCTCTTCCGATCT"
     lr_bad_cb = tmp_path / "lr_bad_cb.fq"
     lr_lines = []
@@ -184,8 +184,9 @@ def test_long_read_unresolved_and_no_cb_exit_3_never_pseudobulk(tmp_path: Path):
         lr_lines.append(f"@bc{i}\n{seq}\n+\n{'I'*len(seq)}\n")
     lr_bad_cb.write_text("".join(lr_lines))
 
+    assert infer_chemistry([lr_bad_cb]).mode == "long_read_no_cb"
     with pytest.raises(UnresolvedChemistryError) as exc_bc:
-        infer_chemistry([lr_bad_cb])
+        v.map_and_quantify([lr_bad_cb])
     assert exc_bc.value.exit_code == 3
     res_cli2 = subprocess.run(
         [sys.executable, "-m", "vernier.cli", "map", "--index", str(idx_p), "-o", str(out_h5), str(lr_bad_cb)],
@@ -223,21 +224,24 @@ def test_v052_non_rna_adt_short_tag_rejected_by_map(tmp_path: Path):
     assert exc_info.value.exit_code == 3
 
 
-def test_v052_blind_sra_non_rna_guard_uses_native_probe(tmp_path: Path, monkeypatch):
-    """Blind map_and_quantify on a .sra path must invoke probe_fastqs_native (never undefined sample_sra_reads) and quarantine non-RNA fixed-oligo .sra cleanly."""
-    import vernier.pipeline as vp
-    from vernier import Vernier, ChemistrySpec, UnresolvedChemistryError
+def test_v052_blind_sra_of_tags_is_refused(tmp_path: Path, monkeypatch):
+    """Blind map_and_quantify refuses an .sra file whose inserts are antibody tags."""
     fake_sra = tmp_path / "dummy.sra"
     fake_sra.write_bytes(b"NCBI.sra")
     fa = tmp_path / "m.fa"; gtf = tmp_path / "m.gtf"
     fa.write_text(">chr1\n" + "ACGT" * 200 + "\n")
     gtf.write_text('chr1\tt\tgene\t10\t700\t.\t+\t.\tgene_id "G1";\nchr1\tt\texon\t10\t700\t.\t+\t.\tgene_id "G1"; transcript_id "T1";\n')
     v = Vernier.from_reference(fa, gtf, n_threads=2)
-    monkeypatch.setattr(v, "detect_chemistry", lambda *a, **k: ChemistrySpec(mode="standard_droplet", cb_stream=0, cdna_stream=1, cb_spans=[(0, 16)], umi_span=(16, 28), cb_len=16, umi_len=12))
-    # Simulate a non-RNA fixed-oligo ADT .sra returned by probe_fastqs_native
-    handle = "GCTTTAAGGCCGGTCCTAGCAA"
-    monkeypatch.setattr(vp, "probe_fastqs_native", lambda *a, **k: ({"ok": True, "n_streams": 2}, [["A" * 28] * 300, [handle + "ACGT" * 8] * 300]))
+    rng = random.Random(52)
+    rseq = lambda n: "".join(rng.choices("ACGT", k=n))
+    cells, tags = [rseq(16) for _ in range(100)], [rseq(15) for _ in range(20)]
+    streams = [[rng.choice(cells) + rseq(12) for _ in range(6000)], [rng.choice(tags) + "GCTTTAAGGCCGGTCCTAGCAA" + rseq(17) for _ in range(6000)]]
+    from vernier._native_bridge import read_layout_native
+    layout = read_layout_native(streams)
+    assert layout["named"] and layout["tags"]
+    monkeypatch.setattr("vernier.chemistry.probe_fastqs_native", lambda *a, **k: ({"ok": True, "is_sra": True, "layout": layout}, streams))
     with pytest.raises(UnresolvedChemistryError) as exc_info:
         v.map_and_quantify(fake_sra)
     assert exc_info.value.status == "atac_or_short_tag_only"
     assert exc_info.value.exit_code == 3
+

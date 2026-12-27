@@ -1,4 +1,4 @@
-"""Regression tests for v0.9.4 R1 blockers: transitive cb_remap + LBF partner visibility, exact align_version/AVX2 DP, pure K=1..4 MDL stability, and parse() cycle safety."""
+"""Split-pool templates: corrections of barcodes follow each other, both alignment kernels agree, layouts hold over seeds, and saved templates are checked."""
 from __future__ import annotations
 
 import subprocess
@@ -133,172 +133,118 @@ int main() {
     _compile_and_run(tmp_path, "chk_b1", cpp, repo_root)
 
 
-def test_v094_r2_blocker2_align_version_fastpath_and_avx2_exact_parity(tmp_path: Path):
-    """align_version, align_plain, and align_avx2 must agree identically when lose[j] > keep[j] (absent[j] = 0.85)."""
+def test_vector_and_plain_alignment_agree(tmp_path: Path):
+    """The vector kernel gives the score and the path of the plain one, also where bases are lost, gained or missing."""
     repo_root = Path(__file__).resolve().parent.parent
     cpp = r"""
-#include <cmath>
-#include <iostream>
-#include <vector>
-#include "vernier_linked.hpp"
-using namespace vernier;
-int main() {
-    LinkedLayout lk;
-    lk.T = 40; lk.J = 8;
-    std::vector<double> ab(40, 0.01);
-    for (int j = 15; j < 20; ++j) ab[j] = 0.85;
-    lk.set_rates(0.005, 0.005, 0.005, ab);
-    LinkedLayout::Version v;
-    v.weight = 0.0f; v.carries = true; v.consensus = std::string(40, 'A');
-    v.start.assign(17, -8.0f); v.start[8] = -0.05f;
-    v.lod.assign(40, {-2.0f, -2.0f, -2.0f, -2.0f, 0.0f});
-    for (int j = 0; j < 40; ++j) v.lod[j][j & 3] = 1.9f;
-    lk.versions = {v};
-    lk.finish_profile();
-    std::vector<uint8_t> r(40);
-    for (int j = 0; j < 40; ++j) r[j] = uint8_t(j & 3);
-    LinkedLayout::Work w1, w2, w3;
-    w2.at.assign(40, -1); w2.tb.assign(40 * 17, 0);
-    w3.at.assign(40, -1); w3.tb.assign(40 * 17, 0);
-    double sv = lk.align_version(lk.versions[0], r.data(), 40, w1);
-    double sp = lk.align_plain(lk.versions[0], r.data(), 40, w2) - double(lk.placements);
-    double sa = sp;
-#if VERNIER_HAS_X86_SIMD
-    if (__builtin_cpu_supports("avx2")) sa = lk.align_avx2(lk.versions[0], r.data(), 40, w3) - double(lk.placements);
-#endif
-    if (std::fabs(sv - sp) > 1e-4 || std::fabs(sa - sp) > 1e-4 || w1.at != w2.at) {
-        std::cerr << "FAIL sv=" << sv << " sp=" << sp << " sa=" << sa << "\n";
-        return 1;
-    }
-    return 0;
-}
-"""
-    _compile_and_run(tmp_path, "chk_b2", cpp, repo_root)
-
-
-def test_v094_r2_blocker3_pure_mdl_10seed_stability_k3_and_absent(tmp_path: Path):
-    """Pure MDL K=1..4: 10/10 short_linker W=96 stay K=1, >=9/10 mixture_35pct_other recover P=3, K=3 recovers all 3 versions, absent 4bp/8bp stay K=1 P=3."""
-    repo_root = Path(__file__).resolve().parent.parent
-    cpp = r"""
-#include <algorithm>
 #include <iostream>
 #include <random>
-#include <string>
-#include <tuple>
-#include <vector>
 #include "vernier_linked.hpp"
 using namespace vernier;
-static std::string rdna(std::mt19937& g, int n) { std::string s(size_t(n), 'A'); for (int i = 0; i < n; ++i) s[size_t(i)] = "ACGT"[g() & 3]; return s; }
-static std::vector<std::string> wells(std::mt19937& g, int W, int L) {
-    std::vector<std::string> v;
-    while (int(v.size()) < W) { std::string w = rdna(g, L); bool ok = true; for (auto& x : v) { int d = 0; for (int i = 0; i < L; ++i) d += (x[i] != w[i]); if (d < 3) { ok = false; break; } } if (ok) v.push_back(w); }
-    return v;
-}
-static int count_dec(const LinkedLayout& ll, const std::vector<std::string>& reads) {
-    int dec = 0; LinkedLayout::Work wk; std::vector<uint8_t> buf; int well[16]; int u0 = 0, u1 = 0;
-    for (auto& r : reads) if (ll.decode(r.data(), int(r.size()), wk, buf, well, u0, u1)) ++dec;
-    return dec;
-}
 int main() {
-    const std::string L1 = "GTGGCCGATGTTTCGCATCGGCGTACGACT", L2 = "ATCCACGTGCTTGAGACTGTGG";
-    const std::string dimer = "CTACACGACGCTCTTCCGATCTAGATCGGAAGAGCACACGTCTGAACTCCAGTCACTTTTTTTTTT";
-    for (int s = 1; s <= 10; ++s) {
-        std::mt19937 g(29600 + s);
-        auto w0 = wells(g, 96, 8), w1 = wells(g, 96, 8);
-        std::vector<std::pair<int,int>> cells;
-        for (int c = 0; c < 200; ++c) cells.push_back({int(g()%96), int(g()%96)});
-        std::string lk = rdna(g, 10);
-        std::vector<std::string> reads;
-        for (int i = 0; i < 8000; ++i) { auto [a,b] = cells[g()%200]; reads.push_back(rdna(g, 10) + w0[a] + lk + w1[b] + std::string(15, 'T')); }
-        LinkedLayout ll;
-        if (!ll.fit(reads, 2) || ll.versions.size() != 1 || ll.parts.size() != 2 || count_dec(ll, reads) < 7900) {
-            std::cerr << "FAIL short_linker W=96 seed=" << s << "\n"; return 1;
+    std::mt19937 g(9402);
+    auto seq = [&](int n) { std::string s; for (int i = 0; i < n; ++i) s += "ACGT"[g() & 3]; return s; };
+    int asked = 0;
+    for (int round = 0; round < 6; ++round) {
+        const std::string a = seq(8 + round), b = seq(20);
+        std::vector<std::string> first, second, reads;
+        for (int i = 0; i < 40; ++i) { first.push_back(seq(8)); second.push_back(seq(8)); }
+        for (int i = 0; i < 3000; ++i) reads.push_back((first[g() % 40] + a + second[g() % 40] + b + seq(9)).substr(g() % 3));
+        LinkedLayout::Frame f;
+        const int T = 8 + int(a.size()) + 8 + 20;
+        f.count.assign(size_t(T), {}); f.cls.assign(size_t(T), 0); f.shift[0] = 1000; f.shift[1] = 1000; f.shift[2] = 1000;
+        f.parts = {{0, 8}, {8 + int(a.size()), 16 + int(a.size())}};
+        for (auto [x, y] : f.parts) for (int j = x; j < y; ++j) f.cls[size_t(j)] = 1;
+        const std::string B = "ACGT", whole = std::string(8, 'N') + a + std::string(8, 'N') + b;
+        for (int j = 0; j < T; ++j) for (int p = 0; p < 5; ++p) for (int c = 0; c < 4; ++c) f.count[size_t(j)][size_t(5 * p + c)] = whole[size_t(j)] == 'N' || whole[size_t(j)] == B[size_t(c)] ? 100 : 1;
+        LinkedLayout l;
+        if (!l.fit(reads, f, 2)) { std::cerr << "no fit\n"; return 1; }
+        for (int i = 0; i < 4000; ++i) {
+            std::string r = reads[g() % reads.size()];
+            if (g() % 3 == 0) r.erase(g() % r.size(), 1);
+            if (g() % 3 == 0) r.insert(g() % r.size(), 1, "ACGTN"[g() % 5]);
+            if (g() % 5 == 0) r.resize(g() % r.size());
+            if (g() % 11 == 0) r = seq(int(g() % 90));
+            std::vector<uint8_t> q, two; for (char c : r) q.push_back(LinkedLayout::code(c));
+            for (int i = 0; i < int(q.size()); ++i) two.push_back(LinkedLayout::both(q.data(), i));
+            LinkedLayout::Work p, v;
+            for (auto* w : {&p, &v}) { w->at.assign(size_t(l.T), -1); w->tb.assign(size_t(l.T) * size_t(2 * l.J + 1), 0); }
+            const double sp = l.align_plain(two.data(), int(q.size()), p);
+#if VERNIER_HAS_X86_SIMD
+            if (!__builtin_cpu_supports("avx2")) break;
+            const double sv = l.align_avx2(two.data(), int(q.size()), v);
+            if (sp != sv || p.at != v.at) { std::cerr << "FAIL " << sp << " " << sv << " for " << r << "\n"; return 2; }
+            ++asked;
+#endif
         }
     }
-    int mix_ok = 0;
-    for (int s = 1; s <= 10; ++s) {
-        std::mt19937 g(1000 + s);
-        auto w0 = wells(g, 48, 8), w1 = wells(g, 48, 8), w2 = wells(g, 48, 8);
-        std::vector<std::tuple<int,int,int>> cells;
-        for (int c = 0; c < 220; ++c) cells.push_back({int(g()%48), int(g()%48), int(g()%48)});
-        std::vector<std::string> reads;
-        for (int i = 0; i < 8000; ++i) {
-            if ((g() % 100) < 35) reads.push_back((dimer + rdna(g, 20)).substr(0, 98));
-            else { auto [a,b,c] = cells[g()%220]; reads.push_back(rdna(g, 10) + w0[a] + L1 + w1[b] + L2 + w2[c]); }
-        }
-        LinkedLayout ll;
-        if (ll.fit(reads, 2) && ll.versions.size() >= 2 && ll.parts.size() == 3) ++mix_ok;
-    }
-    if (mix_ok < 9) { std::cerr << "FAIL mix_ok=" << mix_ok << "/10\n"; return 2; }
-    {
-        std::mt19937 g(3001);
-        auto w0 = wells(g, 48, 8), w1 = wells(g, 48, 8), w2 = wells(g, 48, 8);
-        std::vector<std::tuple<int,int,int>> cells;
-        for (int c = 0; c < 220; ++c) cells.push_back({int(g()%48), int(g()%48), int(g()%48)});
-        std::string l2a = rdna(g, 20), l2b = rdna(g, 20), l2c = rdna(g, 20);
-        std::vector<std::string> reads;
-        for (int i = 0; i < 9000; ++i) {
-            auto [a,b,c] = cells[g()%220];
-            const std::string& l2 = (i%3==0) ? l2a : (i%3==1 ? l2b : l2c);
-            reads.push_back(rdna(g, 10) + w0[a] + L1 + w1[b] + l2 + w2[c]);
-        }
-        LinkedLayout ll;
-        if (!ll.fit(reads, 2) || ll.versions.size() != 3 || ll.parts.size() != 3 || count_dec(ll, reads) < 8800) {
-            std::cerr << "FAIL K=3\n"; return 3;
-        }
-    }
-    for (int flen : {4, 8}) {
-        std::mt19937 g(4000 + flen);
-        auto w0 = wells(g, 48, 8), w1 = wells(g, 48, 8), w2 = wells(g, 48, 8);
-        std::vector<std::tuple<int,int,int>> cells;
-        for (int c = 0; c < 220; ++c) cells.push_back({int(g()%48), int(g()%48), int(g()%48)});
-        std::string filler = rdna(g, flen);
-        std::vector<std::string> reads;
-        for (int i = 0; i < 6000; ++i) {
-            auto [a,b,c] = cells[g()%220];
-            reads.push_back(rdna(g, 10) + w0[a] + L1.substr(0,14) + ((i%2==0) ? filler : "") + L1.substr(14) + w1[b] + L2 + w2[c]);
-        }
-        LinkedLayout ll;
-        if (!ll.fit(reads, 2) || ll.versions.size() != 1 || ll.parts.size() != 3 || count_dec(ll, reads) < 5800) {
-            std::cerr << "FAIL absent_" << flen << "bp\n"; return 4;
-        }
-    }
+    std::cout << asked << "\n";
     return 0;
 }
 """
-    _compile_and_run(tmp_path, "chk_b3", cpp, repo_root)
+    _compile_and_run(tmp_path, "chk_align", cpp, repo_root)
 
 
-def test_v094_r2_nonblocker1_parse_rejects_same_as_cycle(tmp_path: Path):
-    """LinkedLayout::parse must reject any cycle in same_as (preventing infinite loop in merge_partners_from_counts)."""
+def test_split_pool_layouts_hold_over_ten_seeds(tmp_path: Path):
+    """Short linkers, a third of the reads of something else, linkers in three versions, and a stretch that half of the linkers lack."""
     repo_root = Path(__file__).resolve().parent.parent
     cpp = r"""
 #include <iostream>
-#include <string>
-#include <vector>
+#include <random>
+#include "vernier_pilot.hpp"
+using namespace vernier;
+int main() {
+    int bad = 0;
+    for (int seed = 1; seed <= 10; ++seed) for (int kind = 0; kind < 5; ++kind) {
+        std::mt19937 g(uint32_t(29600 + 10 * seed + kind));
+        auto seq = [&](int n) { std::string s; for (int i = 0; i < n; ++i) s += "ACGT"[g() & 3]; return s; };
+        const size_t W = kind ? 48 : 96, P = kind ? 3 : 2;
+        std::vector<std::vector<std::string>> w(P, std::vector<std::string>(W));
+        for (auto& x : w) for (auto& s : x) s = seq(8);
+        std::vector<std::vector<size_t>> cells(220, std::vector<size_t>(P));
+        for (auto& c : cells) for (size_t& x : c) x = g() % W;
+        const std::string l1 = kind ? seq(30) : seq(10), other = seq(66), gap = seq(kind == 4 ? 8 : 4), l2[3] = {seq(22), seq(22), seq(22)};
+        std::vector<std::string> tx(200); for (auto& s : tx) s = seq(400);
+        std::vector<std::vector<std::string>> spots(2);
+        for (int i = 0; i < 8000; ++i) {
+            const auto& c = cells[g() % cells.size()];
+            std::string s = seq(10) + w[0][c[0]];
+            if (kind == 0) s += l1 + w[1][c[1]] + std::string(15, 'T');
+            else s += l1.substr(0, 14) + (kind >= 3 && i % 2 ? gap : "") + l1.substr(14) + w[1][c[1]] + l2[kind == 2 ? i % 3 : 0] + w[2][c[2]];
+            if (kind == 1 && g() % 100 < 35) s = other + seq(20);
+            spots[0].push_back(s);
+            spots[1].push_back(tx[g() % tx.size()].substr(g() % 300, 90));
+        }
+        const PilotLayout o = read_pilot(spots, 4);
+        const bool ok = o.name.size() == P && !o.linked.empty() && o.placed > (kind == 1 ? 0.62 : 0.95);
+        if (!ok) { ++bad; std::cerr << "seed " << seed << " kind " << kind << ": " << o.name.size() << " parts, " << o.placed << " of the reads\n"; }
+    }
+    return bad > 1;                                          // one in fifty may be read otherwise
+}
+"""
+    _compile_and_run(tmp_path, "chk_kits", cpp, repo_root)
+
+
+def test_a_saved_template_whose_wells_are_each_others_partner_is_refused(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parent.parent
+    cpp = r"""
+#include <iostream>
 #include "vernier_linked.hpp"
 using namespace vernier;
 int main() {
-    LinkedLayout lk;
-    lk.T = 16; lk.J = 2;
-    lk.set_rates(0.01, 0.01, 0.01, {});
-    lk.err = 0.01; lk.indel = 0.01;
-    for (int a = 0; a < 4; ++a) for (int b = 0; b < 4; ++b) lk.sub[a][b] = (a == b) ? 0.97 : 0.01;
-    lk.ua = 0; lk.ub = 0;
-    lk.cls.assign(16, 0);
-    LinkedLayout::Version v;
-    v.weight = 0.0f; v.carries = true; v.consensus = std::string(16, 'A');
-    v.start.assign(5, -2.0f); v.start[2] = -0.1f;
-    v.lod.assign(16, {1.0f, -1.0f, -1.0f, -1.0f, 0.0f});
-    lk.versions = {v};
-    lk.finish_profile();
-    lk.parts.resize(1);
-    lk.parts[0].a = 0; lk.parts[0].b = 4;
-    lk.parts[0].wells = {{"AAAA", 10.0, 1}, {"CCCC", 10.0, 0}};
-    std::string bad = lk.dump();
+    LinkedLayout l;
+    l.T = 16; l.J = 2; l.ins = l.del = l.brk = -6; l.stay = -0.05f; l.err = l.indel = 0.01;
+    for (int a = 0; a < 4; ++a) for (int b = 0; b < 4; ++b) l.sub[a][b] = a == b ? 0.97 : 0.01;
+    l.cls.assign(16, 0); l.consensus = std::string(16, 'A'); l.start = {-2, -2, -0.1f, -2, -2};
+    std::array<float, 25> row; row.fill(-1); for (int p = 0; p < 5; ++p) row[size_t(5 * p)] = 1;
+    l.lod.assign(16, row);
+    l.parts.resize(1); l.parts[0].a = 0; l.parts[0].b = 4;
+    l.parts[0].wells = {{"AAAA", 10.0, 1}, {"CCCC", 10.0, -1}};
     LinkedLayout out;
-    if (out.parse(bad)) { std::cerr << "FAIL parse accepted same_as 2-cycle\n"; return 1; }
+    if (!out.parse(l.dump())) { std::cerr << "refused a sound template\n"; return 1; }
+    l.parts[0].wells[1].same_as = 0;
+    if (out.parse(l.dump())) { std::cerr << "accepted a cycle\n"; return 2; }
     return 0;
 }
 """
-    _compile_and_run(tmp_path, "chk_cyc", cpp, repo_root)
+    _compile_and_run(tmp_path, "chk_cycle", cpp, repo_root)

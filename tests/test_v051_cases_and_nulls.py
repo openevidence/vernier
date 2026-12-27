@@ -118,7 +118,7 @@ def test_case4_high_cell_10x_and_34bp_combinatorial_fixtures():
         off = rng.randrange(0, len(tx) - 76)
         s0.append(b1 + linker + umi + b2)
         s1.append(tx[off : off + 76])
-    sp = infer_chemistry_from_streams([s0, s1], native_index=None, max_pilot_reads=10000)
+    sp = infer_chemistry_from_streams([s0, s1])
     assert sp.mode == "combinatorial"
     assert sp.cb_spans == [(0, 9), (23, 34)], f"Expected [(0, 9), (23, 34)], got {sp.cb_spans}"
     assert sp.umi_span == (15, 23), f"Expected (15, 23), got {sp.umi_span}"
@@ -319,7 +319,7 @@ def test_case1_oligo_dt_guard_is_load_bearing():
         off = rng.randrange(0, len(body) - 150)
         s0.append(body[off : off + 150])
         s1.append("TGGTGGTA" + rseq(8) + ("T" * 26) + utr)
-    sp = infer_chemistry_from_streams([s0, s1], native_index=None, max_pilot_reads=4000)
+    sp = infer_chemistry_from_streams([s0, s1])
     assert sp.mode == "paired_no_cb" and sp.cb_len == 0, f"Expected paired_no_cb, got {sp}"
 
 
@@ -348,7 +348,7 @@ def test_untrimmed_151bp_10x_5prime_tso_and_3prime_polyt_readthrough():
             r1 = cb + umi + tso_5p + tx[off : off + 112]
         s0_5p.append(r1[:151])
         s1_5p.append(tx[off : off + 151])
-    sp5 = infer_chemistry_from_streams([s0_5p, s1_5p], native_index=None, max_pilot_reads=6000)
+    sp5 = infer_chemistry_from_streams([s0_5p, s1_5p])
     assert sp5.mode == "standard_droplet", f"Expected standard_droplet on untrimmed 151bp 10x 5', got {sp5}"
     assert sp5.cb_spans == [(0, 16)] and sp5.umi_span == (16, 26), f"Got {sp5.cb_spans}/{sp5.umi_span}"
 
@@ -362,7 +362,7 @@ def test_untrimmed_151bp_10x_5prime_tso_and_3prime_polyt_readthrough():
         r1 = cb + umi + "AACTAGTA" + ("T" * 24) + tx[off : off + 91]
         s0_3p.append(r1[:151])
         s1_3p.append(tx[off : off + 151])
-    sp3 = infer_chemistry_from_streams([s0_3p, s1_3p], native_index=None, max_pilot_reads=6000)
+    sp3 = infer_chemistry_from_streams([s0_3p, s1_3p])
     assert sp3.mode == "standard_droplet", f"Expected standard_droplet on untrimmed 151bp 10x 3', got {sp3}"
     assert sp3.cb_spans == [(0, 16)] and sp3.umi_span == (16, 28), f"Got {sp3.cb_spans}/{sp3.umi_span}"
 
@@ -395,7 +395,7 @@ def test_pe150_parse_split_pool_and_trimmed_10x_5prime_disjoint_crossfit():
             r1c = tx[o - 300 : o - 149]
         p0.append(r1c)
         p1.append((rseq(10) + wl[a] + L1 + wl[b] + L2 + tail)[:126])
-    sp_p = infer_chemistry_from_streams([p0, p1], native_index=None, max_pilot_reads=len(p0))
+    sp_p = infer_chemistry_from_streams([p0, p1])
     assert sp_p.mode == "combinatorial" and sp_p.cb_spans == [(10, 18), (48, 56), (78, 86)] and sp_p.umi_span == (0, 10), sp_p
 
     # 2. 10x 5' TSS-anchored read-through trimmed to 60, 75, and 151 bp (zero read-length cliff!)
@@ -410,6 +410,6 @@ def test_pe150_parse_split_pool_and_trimmed_10x_5prime_disjoint_crossfit():
         r1_full.append((cb + rseq(10) + tso + tx[:112])[:151])
         r2_full.append(tx[off : off + 151])
     for rl in (60, 75, 151):
-        sp5 = infer_chemistry_from_streams([[s[:rl] for s in r1_full], r2_full], native_index=None, max_pilot_reads=5000)
+        sp5 = infer_chemistry_from_streams([[s[:rl] for s in r1_full], r2_full])
         assert sp5.mode == "standard_droplet" and sp5.cb_spans == [(0, 16)] and sp5.umi_span == (16, 26), (rl, sp5)
 

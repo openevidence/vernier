@@ -345,7 +345,7 @@ def test_blind_smartseq_paired_fallback_and_refusal_controls(tmp_path):
 
     ft_r1 = tmp_path / "allT_R1.fq"
     with open(ft_r1, "w") as f1:
-        for i in range(4000):
+        for i in range(6000):
             f1.write(f"@{i}\n{'T'*75}\n+\n{'F'*75}\n")
     with pytest.raises(UnresolvedChemistryError):
         v.detect_chemistry([str(ft_r1), str(r2_p)])
@@ -522,15 +522,21 @@ int main() {
     for (int i = 0; i < 60; ++i) cell.push_back({int(g() % 48), int(g() % 48), int(g() % 48)});
     std::vector<std::string> r;
     for (int i = 0; i < 6000; ++i) { auto& k = cell[g() % 60]; r.push_back(S(10) + w[0][k[0]] + L1 + w[1][k[1]] + L2 + w[2][k[2]]); }
+    LinkedLayout::Frame f; f.count.assign(86, {}); f.cls.assign(86, 0); f.parts = {{10, 18}, {48, 56}, {78, 86}}; f.ua = 0; f.ub = 10; f.shift[0] = double(r.size());
+    const std::string B = "ACGT";
+    for (auto& s : r) for (size_t j = 0; j < s.size(); ++j) f.count[j][5 * (j ? B.find(s[j - 1]) : 4) + B.find(s[j])] += 1;
+    for (int j = 0; j < 10; ++j) f.cls[size_t(j)] = 2;
+    for (auto [a, b] : f.parts) for (int j = a; j < b; ++j) f.cls[size_t(j)] = 1;
     LinkedLayout base;
-    if (!base.fit(r, 2)) return 10;
+    if (!base.fit(r, f, 2)) return 10;
     { LinkedLayout ok; if (!ok.parse(base.dump())) return 11; }
     { LinkedLayout d = base; d.parts[1].wells[0].same_as = 5000000; LinkedLayout m; if (m.parse(d.dump())) return 1; }
     { LinkedLayout d = base; d.parts[1].wells[0].same_as = -5; LinkedLayout m; if (m.parse(d.dump())) return 2; }
     { LinkedLayout d = base; d.parts[2].b += 40; LinkedLayout m; if (m.parse(d.dump())) return 3; }
     { LinkedLayout d = base; d.parts[0].a = -1; LinkedLayout m; if (m.parse(d.dump())) return 4; }
     { LinkedLayout d = base; d.consensus = d.consensus.substr(0, 5); LinkedLayout m; if (m.parse(d.dump())) return 5; }
-    { LinkedLayout d = base; d.parts[0].wells[0].seq = "AC"; LinkedLayout m; if (m.parse(d.dump())) return 6; }
+    { LinkedLayout d = base; d.parts[1].wells[0].seq = "AC"; LinkedLayout m; if (m.parse(d.dump())) return 6; }
+    { LinkedLayout d = base; d.parts[0].wells[0].seq = "ACGTACGTA"; LinkedLayout m; if (m.parse(d.dump())) return 15; }
     { LinkedLayout d = base; d.ua = 0; d.ub = d.T + 10; LinkedLayout m; if (m.parse(d.dump())) return 7; }
     { LinkedLayout d = base; d.cls[0] = 3; LinkedLayout m; if (!m.parse(d.dump())) return 8; }
     { LinkedLayout d = base; d.cls[0] = 4; LinkedLayout m; if (m.parse(d.dump())) return 9; }
@@ -668,15 +674,15 @@ int main(int argc, char** argv) {
         std::string cand; for (size_t k = 0; k < t2.size(); ++k) { if (k) cand.push_back(' '); cand += t2[k]; }
         LinkedLayout tl; return !tl.parse(cand);
     };
-    if (!must_reject(7, "125.886")) return 3;
-    if (!must_reject(7, "1000")) return 4;
-    if (!must_reject(7, "5")) return 5;
-    if (!must_reject(7, "-1000")) return 6;
-    if (!must_reject(7, "0.2")) return 7;
-    if (!must_reject(2, "0.5")) return 8;
-    if (!must_reject(8, "0.0")) return 9;
-    if (!must_reject(9, "-0.1")) return 10;
-    if (!must_reject(6, "1.5")) return 11;
+    if (!must_reject(8, "125.886")) return 3;
+    if (!must_reject(8, "1000")) return 4;
+    if (!must_reject(8, "5")) return 5;
+    if (!must_reject(8, "-1000")) return 6;
+    if (!must_reject(8, "0.2")) return 7;
+    if (!must_reject(3, "0.5")) return 8;
+    if (!must_reject(9, "0.0")) return 9;
+    if (!must_reject(10, "-0.1")) return 10;
+    if (!must_reject(7, "1.5")) return 11;
     return 0;
 }
 """)
@@ -689,7 +695,7 @@ int main(int argc, char** argv) {
         subprocess.run([str(exe), str(body_f)], env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}, check=True)
 
     # 2. Public layout_from end-to-end verification in release build: damaged indel/sub/ins raise cleanly (no segfault!)
-    for idx, val in ((7, "125.886"), (7, "1000"), (7, "5"), (7, "-1000"), (2, "0.5"), (8, "0.0")):
+    for idx, val in ((8, "125.886"), (8, "1000"), (8, "5"), (8, "-1000"), (3, "0.5"), (9, "0.0")):
         t2 = list(toks)
         t2[idx] = val
         bad_lay = json.loads(json.dumps(lay))

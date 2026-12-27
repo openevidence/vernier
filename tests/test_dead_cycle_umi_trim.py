@@ -1,11 +1,11 @@
-"""Regression tests for _trim_umi_span_pcr_dup() with dead sequencing cycles ('N')."""
+"""The molecule's index ends where copies of a molecule stop agreeing, whatever cycles failed ('N') within or beside it."""
 from __future__ import annotations
 
 from pathlib import Path
 import random
 
 from vernier import Vernier
-from vernier.chemistry import _trim_umi_span_pcr_dup
+from vernier.chemistry import infer_chemistry_from_streams
 
 
 def _make_mini_genome(tmp_path: Path):
@@ -106,12 +106,18 @@ def _sim_pcr_dup_pairs(
     return st_cb, st_cdna, cb_spans, u0, u1
 
 
+def _index(st_cb, st_cdna, cb_spans):
+    sp = infer_chemistry_from_streams([st_cb, st_cdna])
+    assert sp.cb_stream == 0 and sp.cb_spans == cb_spans, sp
+    return sp.umi_span
+
+
 def test_dead_cycle_inside_umi_does_not_truncate_grow_right():
     # Untrimmed R1: 16 bp CB + 12 bp UMI (dead cycle 'N' at offset 6) + 40 bp de-phased noise
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=40, dead_offsets=(6,), seed=101
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (16, 28), f"Expected full 12-bp UMI (16, 28), got {got}"
 
 
@@ -120,7 +126,7 @@ def test_dead_cycle_inside_umi_does_not_truncate_grow_left():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=False, umi_len=12, noise_len=40, dead_offsets=(5,), seed=202
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (40, 52), f"Expected full 12-bp UMI (40, 52), got {got}"
 
 
@@ -130,13 +136,13 @@ def test_trailing_dead_cycle_on_clean_r1_trims_consistently():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=0, dead_offsets=(11,), seed=303
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (16, 27), f"Expected trailing dead cycle to trim to (16, 27), got {got}"
 
     st_cb_n, st_cdna_n, cb_spans_n, u0_n, u1_n = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=20, dead_offsets=(11,), seed=303
     )
-    got_n = _trim_umi_span_pcr_dup(st_cb_n, st_cdna_n, cb_spans_n, u0_n, u1_n)
+    got_n = _index(st_cb_n, st_cdna_n, cb_spans_n)
     assert got_n == got, f"Boundary discontinuity: without noise {got} vs with noise {got_n}"
 
 
@@ -145,13 +151,13 @@ def test_leading_dead_cycle_on_clean_grow_left_trims_consistently():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=False, umi_len=12, noise_len=0, dead_offsets=(0,), seed=304
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (1, 12), f"Expected leading dead cycle to trim to (1, 12), got {got}"
 
     st_cb_n, st_cdna_n, cb_spans_n, u0_n, u1_n = _sim_pcr_dup_pairs(
         grow_right=False, umi_len=12, noise_len=20, dead_offsets=(0,), seed=304
     )
-    got_n = _trim_umi_span_pcr_dup(st_cb_n, st_cdna_n, cb_spans_n, u0_n, u1_n)
+    got_n = _index(st_cb_n, st_cdna_n, cb_spans_n)
     assert got_n == (21, 32), f"Expected leading dead cycle with noise to trim to (21, 32), got {got_n}"
 
 
@@ -160,7 +166,7 @@ def test_trailing_all_n_tail_trims_to_umi_end():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=20, all_n_noise=True, seed=305
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (16, 28), f"Trailing all-'N' tail was not trimmed: {got}"
 
 
@@ -169,21 +175,21 @@ def test_leading_all_n_tail_trims_to_umi_start():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=False, umi_len=12, noise_len=20, all_n_noise=True, seed=306
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (20, 32), f"Leading all-'N' tail was not trimmed: {got}"
 
 
 def test_empty_check_window_preserves_span():
-    # When every position in the anchor check window has tot[k] == 0, return (u0, u1) without NaN warnings.
+    # Four dead cycles in the middle of the index.
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=0, dead_offsets=(4, 5, 6, 7), seed=307
     )
-    assert _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1) == (u0, u1)
+    assert _index(st_cb, st_cdna, cb_spans) == (u0, u1)
 
     st_cb_l, st_cdna_l, cb_spans_l, u0_l, u1_l = _sim_pcr_dup_pairs(
         grow_right=False, umi_len=12, noise_len=0, dead_offsets=(4, 5, 6, 7), seed=308
     )
-    assert _trim_umi_span_pcr_dup(st_cb_l, st_cdna_l, cb_spans_l, u0_l, u1_l) == (u0_l, u1_l)
+    assert _index(st_cb_l, st_cdna_l, cb_spans_l) == (u0_l, u1_l)
 
 
 def test_dead_cycle_at_first_noise_base_does_not_extend_umi():
@@ -191,7 +197,7 @@ def test_dead_cycle_at_first_noise_base_does_not_extend_umi():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=40, dead_noise_offsets=(0,), seed=405
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (16, 28), f"Dead noise base leaked into trimmed UMI span: {got}"
 
 
@@ -200,19 +206,18 @@ def test_normal_dephased_polyt_without_dead_cycles_trims_exact_boundary():
     st_cb, st_cdna, cb_spans, u0, u1 = _sim_pcr_dup_pairs(
         grow_right=True, umi_len=12, noise_len=40, dead_offsets=(), seed=505
     )
-    got = _trim_umi_span_pcr_dup(st_cb, st_cdna, cb_spans, u0, u1)
+    got = _index(st_cb, st_cdna, cb_spans)
     assert got == (16, 28)
 
     st_cb_l, st_cdna_l, cb_spans_l, u0_l, u1_l = _sim_pcr_dup_pairs(
         grow_right=False, umi_len=12, noise_len=40, dead_offsets=(), seed=606
     )
-    got_l = _trim_umi_span_pcr_dup(st_cb_l, st_cdna_l, cb_spans_l, u0_l, u1_l)
+    got_l = _index(st_cb_l, st_cdna_l, cb_spans_l)
     assert got_l == (40, 52)
 
 
 def test_end_to_end_trailing_n_tail_quantifies_normally(tmp_path: Path):
-    # 16 bp CB + 12 bp UMI + 20x'N': _pos_entropy_and_cov scores all-'N' as H = 2.0,
-    # so _trim_umi_span_pcr_dup must trim the candidate (16, 48) span down to (16, 28).
+    # 16 bp CB + 12 bp UMI + 20x'N': cycles that read nothing are no part of the index.
     fa, gtf, g1_tx, g2_tx = _make_mini_genome(tmp_path)
     v = Vernier.from_reference(fa, gtf, n_threads=4)
     rng = random.Random(701)
@@ -272,7 +277,7 @@ def test_end_to_end_file_wide_dead_last_umi_base_quantifies_normally(tmp_path: P
 
 
 def test_end_to_end_tile_local_interior_dead_cycle_recovers_full_umi(tmp_path: Path):
-    # First 10,000 reads (head pilot tile) have a dead cycle ('N') at UMI offset 6 (pos 22);
+    # The first 10,000 of 10,600 reads have a dead cycle ('N') at UMI offset 6 (pos 22);
     # subsequent clean reads carry valid 12-bp UMIs sharing 6-bp prefixes in pairs.
     # Truncating to (16, 22) leaves pos 22 outside umi_span (so head-tile reads pass
     # umi_is_valid on a 6-bp UMI) and collapses clean pairs sharing a 6-bp prefix.
@@ -295,7 +300,7 @@ def test_end_to_end_tile_local_interior_dead_cycle_recovers_full_umi(tmp_path: P
     r1_lines: list[str] = []
     r2_lines: list[str] = []
 
-    # Head tile: 25 cells * 100 molecules * 4 PCR dups = 10,000 reads (covers default max_pilot_reads=10000).
+    # Head tile: 25 cells * 100 molecules * 4 PCR dups = 10,000 reads.
     for ci, cb in enumerate(cbs):
         for mi in range(100):
             umi = "".join(bases[rng.randrange(4)] for _ in range(12))
@@ -325,7 +330,6 @@ def test_end_to_end_tile_local_interior_dead_cycle_recovers_full_umi(tmp_path: P
     p2.write_text("".join(r2_lines))
 
     sp = v.detect_chemistry([p1, p2])
-    assert sp.pilot_reads == 10000, f"Expected pilot capped inside head tile, got {sp.pilot_reads}"
     assert sp.cb_spans == [(0, 16)] and sp.umi_span == (16, 28) and sp.umi_len == 12, sp.to_dict()
     ad = v.map_and_quantify([p1, p2], chemistry=sp)
     assert ad.n_obs == 25, f"Expected 25 cells, got {ad.n_obs}"

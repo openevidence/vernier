@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Sequence
 
 import json
-from ._native_bridge import NativeIndex, import_output_libraries_early, is_sra_path, probe_fastqs_native
-from .chemistry import LINKED_TAG, ChemistrySpec, UnresolvedChemistryError, _make_native_const_run_cb, infer_chemistry, infer_chemistry_from_streams
+from ._native_bridge import NativeIndex, import_output_libraries_early, is_sra_path
+from .chemistry import LINKED_TAG, MIN_INSERT, ChemistrySpec, UnresolvedChemistryError, infer_chemistry
 from .seqspec_io import export_seqspec, load_seqspec
 
 
@@ -47,27 +47,103 @@ class Vernier:
     def stats(self) -> dict:
         return self.index.stats()
 
-    def detect_chemistry(self, fastq_paths: str | Path | Sequence[str | Path], max_pilot_reads: int = 10000) -> ChemistrySpec:
-        if isinstance(fastq_paths, (str, Path)):
-            p_single = Path(fastq_paths)
-            if is_sra_path(p_single):
-                sra_cap = max(15000, int(max_pilot_reads))
-                stats, streams = probe_fastqs_native([str(p_single)], None, max_reads=max(100000, 5 * sra_cap), pilot_cap=sra_cap)
-                if not stats.get("ok", False):
-                    raise RuntimeError(stats.get("error") or f"Failed reading .sra file: {p_single}")
-                def _grow_sra(gn: int):
-                    _, gs = probe_fastqs_native([str(p_single)], None, max_reads=max(200000, 5 * gn), pilot_cap=gn)
-                    return (gs[0], gs[1]) if len(gs) == 2 else (gs[0], [])
-                return infer_chemistry_from_streams(
-                    streams, native_index=self.index, max_pilot_reads=max_pilot_reads,
-                    grow_paired_cb=(_grow_sra if len(streams) == 2 else None),
-                    cdna_const_run_cb=_make_native_const_run_cb([p_single]),
-                    skipped_n_head=bool(stats.get("skipped_n_head", False)),
+    @staticmethod
+    def detect_chemistry(fastq_paths: str | Path | Sequence[str | Path], max_reads: int = 160000) -> ChemistrySpec:
+        """The layout of a library, see `infer_chemistry`. No index is needed for it."""
+        return infer_chemistry([fastq_paths] if isinstance(fastq_paths, (str, Path)) else fastq_paths, max_reads=max_reads)
+
+    @staticmethod
+    def resolve_chemistry(
+        fastq_paths,
+        *,
+        chemistry: ChemistrySpec | None = None,
+        seqspec: str | Path | None = None,
+        layout_from: str | Path | dict[str, Any] | None = None,
+        allow_unbarcoded: bool = False,
+        detect_fn=None,
+    ) -> ChemistrySpec:
+        if chemistry is not None:
+            return chemistry
+        if layout_from is not None:
+            raw_probe = layout_from if isinstance(layout_from, dict) else json.loads(Path(layout_from).read_text())
+            raw_rc = raw_probe.get("exit_code")
+            if raw_rc is not None and int(raw_rc) == 3 and not allow_unbarcoded:
+                raise UnresolvedChemistryError(
+                    f"Saved probe layout recorded exit_code=3 (status={raw_probe.get('status', 'unresolved')!r}). "
+                    "Pass allow_unbarcoded=True (--allow-unbarcoded) to override a non-droplet/single-mate probe rejection.",
+                    status=str(raw_probe.get("status", "unresolved")),
+                    exit_code=3,
+                    diagnostics={"probe": raw_probe},
                 )
-            return infer_chemistry([p_single], native_index=self.index, max_pilot_reads=max_pilot_reads)
-        if len(fastq_paths) == 1 and not isinstance(fastq_paths[0], (list, tuple)) and is_sra_path(fastq_paths[0]):
-            return self.detect_chemistry(fastq_paths[0], max_pilot_reads=max_pilot_reads)
-        return infer_chemistry(fastq_paths, native_index=self.index, max_pilot_reads=max_pilot_reads)
+            return ChemistrySpec.from_probe_json(raw_probe)
+        if seqspec is not None:
+            return load_seqspec(seqspec)
+        is_sra = False
+        sra_path = None
+        r1_list: list[Path] = []
+        if isinstance(fastq_paths, (str, Path)) and is_sra_path(fastq_paths):
+            is_sra = True; sra_path = Path(fastq_paths); r1_list = [sra_path]; detect_pair = [sra_path]; is_paired = True
+        elif (isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 1
+              and not isinstance(fastq_paths[0], (list, tuple)) and is_sra_path(fastq_paths[0])):
+            is_sra = True; sra_path = Path(fastq_paths[0]); r1_list = [sra_path]; detect_pair = [sra_path]; is_paired = True
+        elif isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 2 and isinstance(fastq_paths[0], (list, tuple)):
+            r1_list = [Path(p) for p in fastq_paths[0]]; r2_list = [Path(p) for p in fastq_paths[1]]
+            detect_pair = [r1_list, r2_list]; is_paired = True
+        elif isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 2:
+            r1_list = [Path(fastq_paths[0])]; r2_list = [Path(fastq_paths[1])]
+            detect_pair = [r1_list[0], r2_list[0]]; is_paired = True
+        else:
+            fq_list = [Path(p) for p in (fastq_paths if isinstance(fastq_paths, (list, tuple)) else [fastq_paths])]
+            detect_pair = [fq_list]; is_paired = False
+        if not is_sra:
+            for dp in [p for item in detect_pair for p in (item if isinstance(item, list) else [item])]:
+                try:
+                    if str(dp) == "-" or (dp.exists() and not stat.S_ISREG(dp.stat().st_mode)):
+                        raise ValueError(
+                            f"Cannot auto-detect chemistry from non-seekable stream {dp!r}; "
+                            "pass chemistry=ChemistrySpec(...) or seqspec=... explicitly."
+                        )
+                except OSError:
+                    pass
+        chem = (detect_fn or Vernier.detect_chemistry)(sra_path if is_sra else detect_pair)
+        if is_sra and chem.mode == "single_end_no_cb" and not allow_unbarcoded:
+            raise UnresolvedChemistryError(
+                "VERNIER detected only one biological read segment with no cell barcode in this .sra archive. "
+                "Pass allow_unbarcoded=True (--allow-unbarcoded) to quantify single-mate plate/Smart-seq2 .sra runs.",
+                status="single_mate_only", exit_code=3, diagnostics={"inferred_layout": chem.to_dict()},
+            )
+        if chem.mode == "long_read_no_cb" and not allow_unbarcoded:
+            raise UnresolvedChemistryError(
+                "VERNIER could not resolve a cell barcode in long-read input (mode=long_read_no_cb, cb_len=0). "
+                "Refusing to write a 1-cell pseudobulk matrix; pass an explicit ChemistrySpec, --seqspec, "
+                "or allow_unbarcoded=True (--allow-unbarcoded) if this run is intentionally bulk/unbarcoded.",
+                status="no_barcode_long_read", exit_code=3, diagnostics={"inferred_layout": chem.to_dict()},
+            )
+        if is_sra and chem.mode in ("long_read_single", "long_read_concatemer"):
+            raise UnresolvedChemistryError(
+                f"VERNIER found long reads with cell barcodes in this .sra archive (cb_len={chem.cb_len}, umi_len={chem.umi_len}), and maps long reads from FASTQ only. "
+                "Convert the archive first, for example with fasterq-dump, and map the FASTQ file.",
+                status="long_reads_need_fastq", exit_code=3, diagnostics={"inferred_layout": chem.to_dict()},
+            )
+        if chem.mode == "paired_no_cb" and len(r1_list) == 1 and not allow_unbarcoded:
+            raise UnresolvedChemistryError(
+                "VERNIER found no cell barcode in either mate (mode=paired_no_cb, cb_len=0): bulk RNA, one cell of a plate, or "
+                "chromatin. Pass allow_unbarcoded=True (--allow-unbarcoded) to count the reads of each file as one cell.",
+                status="no_barcode_bulk_or_ss2", exit_code=3, diagnostics={"inferred_layout": chem.to_dict()},
+            )
+        if is_paired and not allow_unbarcoded and chem.cb_len > 0 and (chem.umi_len == 0 or chem.tags or chem.cdna_median_len < MIN_INSERT):
+            what = (
+                "the inserts are short oligos, antibody tags or guides" if chem.tags
+                else f"the inserts are {chem.cdna_median_len} bases long" if chem.cdna_median_len < MIN_INSERT
+                else "nothing beside the barcode counts molecules, as in chromatin libraries"
+            )
+            raise UnresolvedChemistryError(
+                f"VERNIER found cell barcodes but no gene expression: {what} (umi_len={chem.umi_len}, cdna_median_len={chem.cdna_median_len}). "
+                "Refusing to map phantom cells; pass an explicit ChemistrySpec, --seqspec, or allow_unbarcoded=True (--allow-unbarcoded) to override.",
+                status="atac_or_short_tag_only", exit_code=3,
+                diagnostics={"inferred_layout": chem.to_dict(), "cdna_median_len": chem.cdna_median_len},
+            )
+        return chem
 
     def map_and_quantify(
         self,
@@ -134,95 +210,9 @@ class Vernier:
             if len(spot_range) != 2 or int(spot_range[0]) < 0 or int(spot_range[1]) <= int(spot_range[0]):
                 raise ValueError(f"Invalid spot_range={spot_range!r}; require 0 <= START < END")
 
-        if chemistry is not None:
-            chem = chemistry
-        elif layout_from is not None:
-            raw_probe = layout_from if isinstance(layout_from, dict) else json.loads(Path(layout_from).read_text())
-            raw_rc = raw_probe.get("exit_code")
-            if raw_rc is not None and int(raw_rc) == 3 and not allow_unbarcoded:
-                raise UnresolvedChemistryError(
-                    f"Saved probe layout recorded exit_code=3 (status={raw_probe.get('status', 'unresolved')!r}). "
-                    "Pass allow_unbarcoded=True (--allow-unbarcoded) to override a non-droplet/single-mate probe rejection.",
-                    status=str(raw_probe.get("status", "unresolved")),
-                    exit_code=3,
-                    diagnostics={"probe": raw_probe},
-                )
-            chem = ChemistrySpec.from_probe_json(raw_probe)
-        elif seqspec is not None:
-            chem = load_seqspec(seqspec)
-        else:
-            if not is_sra:
-                for dp in [p for item in detect_pair for p in (item if isinstance(item, list) else [item])]:
-                    try:
-                        if str(dp) == "-" or (dp.exists() and not stat.S_ISREG(dp.stat().st_mode)):
-                            raise ValueError(
-                                f"Cannot auto-detect chemistry from non-seekable stream {dp!r}; "
-                                "pass chemistry=ChemistrySpec(...) or seqspec=... explicitly."
-                            )
-                    except OSError:
-                        pass
-            chem = self.detect_chemistry(sra_path if is_sra else detect_pair)
-            if is_sra and chem.mode == "single_end_no_cb" and not allow_unbarcoded:
-                raise UnresolvedChemistryError(
-                    "VERNIER detected only one biological read segment with no cell barcode in this .sra archive. "
-                    "Pass allow_unbarcoded=True (--allow-unbarcoded) to quantify single-mate plate/Smart-seq2 .sra runs.",
-                    status="single_mate_only",
-                    exit_code=3,
-                    diagnostics={"inferred_layout": chem.to_dict()},
-                )
-            if chem.mode == "long_read_no_cb" and not allow_unbarcoded:
-                raise UnresolvedChemistryError(
-                    "VERNIER could not resolve a cell barcode in long-read input (mode=long_read_no_cb, cb_len=0). "
-                    "Refusing to write a 1-cell pseudobulk matrix; pass an explicit ChemistrySpec, --seqspec, "
-                    "or allow_unbarcoded=True (--allow-unbarcoded) if this run is intentionally bulk/unbarcoded.",
-                    status="no_barcode_long_read",
-                    exit_code=3,
-                    diagnostics={"inferred_layout": chem.to_dict()},
-                )
-            if chem.mode == "paired_no_cb" and len(r1_list) == 1 and not allow_unbarcoded:
-                raise UnresolvedChemistryError(
-                    "VERNIER found no cell barcode in either mate (mode=paired_no_cb, cb_len=0): bulk RNA, one cell of a plate, or "
-                    "chromatin. Pass allow_unbarcoded=True (--allow-unbarcoded) to count the reads of each file as one cell.",
-                    status="no_barcode_bulk_or_ss2",
-                    exit_code=3,
-                    diagnostics={"inferred_layout": chem.to_dict()},
-                )
-            if (
-                is_paired
-                and not allow_unbarcoded
-                and chem.mode in ("standard_droplet", "combinatorial", "anchor_relative_stagger")
-                and chem.cb_len > 0
-            ):
-                from .chemistry import _oligo_run, _read_fq_sample
-                cdna_med = int(getattr(chem, "cdna_median_len", 0) or 0)
-                const_run = int(getattr(chem, "cdna_min_block_const_run", 0) or 0)
-                if cdna_med <= 0:
-                    cdna_idx = 1 - int(chem.cb_stream or 0)
-                    if is_sra:
-                        _, bio_streams = probe_fastqs_native([str(sra_path)], None, max_reads=20000, pilot_cap=2000)
-                        bio_seqs = bio_streams[cdna_idx] if cdna_idx < len(bio_streams) else []
-                    else:
-                        cdna_p = r2_list[0] if cdna_idx == 1 else r1_list[0]
-                        bio_seqs = _read_fq_sample(cdna_p, max_reads=max(2000, int(chem.pilot_reads or 2000)))
-                    if bio_seqs:
-                        lens_b = sorted(len(s) for s in bio_seqs)
-                        cdna_med = int(lens_b[len(lens_b) // 2])
-                        const_run = _oligo_run(bio_seqs, cdna_med)
-                if cdna_med > 0:
-                    if chem.umi_len == 0 or cdna_med < 30 or const_run >= 10:
-                        raise UnresolvedChemistryError(
-                            f"VERNIER detected a non-RNA short-tag/fixed-oligo or no-UMI library "
-                            f"(umi_len={chem.umi_len}, cdna_median_len={cdna_med}, cdna_max_constant_run={const_run}). "
-                            f"Refusing to map phantom cells; pass an explicit ChemistrySpec, --seqspec, "
-                            f"or allow_unbarcoded=True (--allow-unbarcoded) to override.",
-                            status="atac_or_short_tag_only",
-                            exit_code=3,
-                            diagnostics={
-                                "inferred_layout": chem.to_dict(),
-                                "cdna_median_len": cdna_med,
-                                "cdna_max_constant_run": const_run,
-                            },
-                        )
+        chem = Vernier.resolve_chemistry(
+            fastq_paths, chemistry=chemistry, seqspec=seqspec, layout_from=layout_from, allow_unbarcoded=allow_unbarcoded, detect_fn=self.detect_chemistry,
+        )
 
         if export_seqspec_path is not None:
             exp_fqs = [sra_path] if is_sra else ([r1_list[0], r2_list[0]] if is_paired else [fq_list[0]])
@@ -238,6 +228,7 @@ class Vernier:
             "umi_span": ([int(chem.umi_span[0]), int(chem.umi_span[1])] if chem.umi_span else None),
             "anchor_seq": chem.anchor_seq,
             "anchor_spec": chem.anchor_spec,
+            "segments": chem.segments,
             "protocol_strand": p_strand,
         }, sort_keys=True, separators=(",", ":"))
 
@@ -248,8 +239,6 @@ class Vernier:
             elif chem.mode == "smartseq3_umi":
                 tag_s, _, sp_s = chem.anchor_seq.partition("|")
                 anchor_spec = f"__SS3__:{tag_s}:{chem.umi_len}:{sp_s}:{int(chem.cdna_stream or 0)}"
-            elif chem.mode == "anchor_relative_stagger":
-                anchor_spec = chem.anchor_spec
             elif chem.anchor_spec.startswith(LINKED_TAG):
                 # Shards of one library must share one layout; otherwise it is learned again from the whole file.
                 shared = layout_from is not None or (emit_shards is not None and not is_sra)
@@ -276,6 +265,7 @@ class Vernier:
                     emit_shard_path=emit_shards,
                     layout_json=canonical_layout,
                     source_id=src_id,
+                    segments=chem.segments if is_sra else "",
                 )
                 if emit_shards is not None:
                     map_stats["vernier_chemistry"] = chem.to_dict()

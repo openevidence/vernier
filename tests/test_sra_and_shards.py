@@ -235,7 +235,7 @@ def test_cb_start_7_correlated_suffix_high_cell_count_regression():
         s0.append(cb + umi)
         s1.append(tx[off : off + 90])
 
-    sp = infer_chemistry_from_streams([s0, s1], native_index=None, max_pilot_reads=16000)
+    sp = infer_chemistry_from_streams([s0, s1])
     assert sp.mode == "standard_droplet"
     assert sp.cb_spans == [(0, 16)], f"Expected full [(0, 16)], got {sp.cb_spans} (cb_start=7 truncation!)"
     assert sp.umi_span == (16, 28), f"Expected umi (16, 28), got {sp.umi_span}"
@@ -366,6 +366,7 @@ def test_live_sra_omp_thread_limit_no_silent_drop_and_probe_sra_fields(tmp_path:
     )
     assert p2.returncode == 0, p2.stderr
     _assert_exact_anndata_parity(ad.read_h5ad(out1), ad.read_h5ad(out8_lim2))
+
 
 
 def test_sra_relative_path_canonicalized_and_diagnostic_hint(tmp_path, monkeypatch):

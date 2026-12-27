@@ -1,6 +1,6 @@
 #include "vernier_core.hpp"
 #include "vernier_gz.hpp"
-#include "vernier_linked.hpp"
+#include "vernier_pilot.hpp"
 #include "vernier_quant.hpp"
 #include "vernier_sra.hpp"
 #include "vernier_shard.hpp"
@@ -1170,17 +1170,17 @@ struct MinHashPilot {
     }
 };
 
-// The cDNA of many molecules, those with the smallest hashes whatever the order of the reads, gathered by all threads together.
-// Learns a linked layout from the technical reads with the smallest hashes in the library, so the order of reads in the
-// file does not matter. The layout found from the head of the file, which was checked against the mates, stays when this one has other parts.
+// Learns a linked layout again from the technical reads with the smallest hashes in the library, so that the order of the reads
+// in the file does not matter. Where the parts lie stays as the pilot showed it.
 static void refit_linked(LinkedLayout& linked, std::vector<MinHashPilot>& samples, int nt) {
-    MinHashPilot all(LinkedLayout::PILOT);
+    MinHashPilot all(layout::PILOT);
     for (auto& s : samples) for (const auto& it : s.extract_items()) all.consider_key(it.key, it.seq);
     const auto reads = all.extract();
     LinkedLayout again;
-    if (again.fit(reads, nt) && again.parts.size() == linked.parts.size()) linked = std::move(again);
+    if (!reads.empty() && again.fit(reads, linked.frame(reads), nt)) linked = std::move(again);
 }
 
+// The cDNA of many molecules, those with the smallest hashes whatever the order of the reads, gathered by all threads together.
 struct SharedSample {
     static constexpr size_t SHARDS = 64, EACH = 2048;
     struct Shard { std::mutex lock; std::map<uint64_t, std::string> reads; std::atomic<uint64_t> bound{~0ULL}; };
@@ -1475,20 +1475,25 @@ double vernier_probe_fastq_mappability(void* h, const char* fq_path, int max_rea
     } catch (...) { return -1.0; }
 }
 
-// Layout of barcodes held together by linkers, learned from newline-separated reads; an empty string when there is none.
-// Their cDNA mates, line by line, tell barcode from transcript.
-char* vernier_fit_linked(const char* reads_nl, const char* mates_nl, int n_threads) {
+// How the reads of a library name cell and molecule, from a pilot of whole spots: one a line, its reads separated by tabs.
+char* vernier_read_layout(const char* spots, int cut, int n_threads) {
     try {
-        auto lines = [](const char* p) {
-            std::vector<std::string> v;
-            while (p && *p) { const char* e = std::strchr(p, '\n'); if (!e) e = p + std::strlen(p); v.emplace_back(p, e); p = *e ? e + 1 : e; }
-            return v;
-        };
-        const std::vector<std::string> reads = lines(reads_nl), mates = lines(mates_nl);
-        LinkedLayout l;
-        const bool ok = l.fit(reads, n_threads > 0 ? n_threads : omp_get_max_threads(), nullptr, mates.size() == reads.size() ? &mates : nullptr);
-        return dup_cstr(ok ? l.dump() : std::string());
-    } catch (...) { return dup_cstr(std::string()); }
+        std::vector<std::vector<std::string>> reads;
+        for (const char* p = spots; p && *p;) {
+            const char* e = std::strchr(p, '\n'); if (!e) e = p + std::strlen(p);
+            size_t k = 0;
+            for (const char* a = p; ; ++k) {
+                const char* b = std::find(a, e, '\t');
+                if (k == reads.size()) reads.emplace_back(k ? reads[0].size() - 1 : 0);
+                reads[k].emplace_back(a, b);
+                if (b == e) break;
+                a = b + 1;
+            }
+            for (++k; k < reads.size(); ++k) reads[k].emplace_back();
+            p = *e ? e + 1 : e;
+        }
+        return dup_cstr(read_pilot(reads, n_threads > 0 ? n_threads : std::min(16, omp_get_max_threads()), cut != 0).json());
+    } catch (const std::exception& e) { return dup_cstr(std::string("{\"error\":\"") + json_escape(e.what()) + "\"}"); }
 }
 
 const char* vernier_align_fastq(
@@ -1726,7 +1731,8 @@ const char* vernier_map_and_quantify_paired_ex(
     uint64_t spot_end,
     const char* emit_shard_path,
     const char* layout_json_cstr,
-    const char* source_id_cstr
+    const char* source_id_cstr,
+    const char* segments_cstr
 );
 
 const char* vernier_map_and_quantify_paired(
@@ -1746,7 +1752,7 @@ const char* vernier_map_and_quantify_paired(
 ) {
     return vernier_map_and_quantify_paired_ex(
         h, r1_list_semi, r2_list_semi, cb_stream, cb_spans_str, umi_span_str, anchor_spec_cstr, whitelist_path, protocol_strand, max_reads, n_threads, out_sam_path, compute_isoforms,
-        0ULL, 0ULL, nullptr, nullptr, nullptr
+        0ULL, 0ULL, nullptr, nullptr, nullptr, nullptr
     );
 }
 
@@ -2078,584 +2084,194 @@ void vernier_free_cstr(char* p) {
 }
 
 
-// Fast native C++20 streaming windowed constant-run scanner (FASTQ / .fastq.gz / .sra).
-// Scans contiguous `block_reads` windows up to `max_reads` reads, stopping immediately as soon
-// as any window has longest low-entropy run (cov >= 0.50 && H < 0.80 bits) < 10.
-// Returns min constant run across windows (0..150), or -1 on unreadable input.
-int vernier_min_window_const_run(
-    const char* paths_nl,
-    int sra_stream_idx,
-    uint64_t max_reads,
-    uint64_t block_reads
-) {
-    if (!paths_nl || !*paths_nl) return -1;
-    if (max_reads == 0) max_reads = 160000;
-    if (block_reads < 20) block_reads = 2000;
-
-    std::vector<std::string> paths;
-    {
-        std::string cur;
-        for (const char* p = paths_nl; *p; ++p) {
-            if (*p == '\n') { if (!cur.empty()) paths.push_back(cur); cur.clear(); }
-            else cur.push_back(*p);
-        }
-        if (!cur.empty()) paths.push_back(cur);
-    }
-    if (paths.empty()) return -1;
-
-    // Match Python _read_fq_paired_sample: subsample up to 8 evenly strided files when > 8 lanes are given.
-    std::vector<std::string> sampled_paths;
-    if (paths.size() > 8) {
-        sampled_paths.reserve(8);
-        const double step = double(paths.size()) / 8.0;
-        for (size_t i = 0; i < 8; ++i) sampled_paths.push_back(paths[static_cast<size_t>(double(i) * step)]);
-    } else {
-        sampled_paths = paths;
-    }
-
-    constexpr size_t MAX_L = 150;
-    auto score_counts = [](const uint32_t c_arr[MAX_L][4], const uint32_t v_arr[MAX_L], uint64_t wn) -> int {
-        int cur = 0, mx = 0;
-        const double inv_n = 1.0 / double(wn);
-        for (size_t i = 0; i < MAX_L; ++i) {
-            if (double(v_arr[i]) * inv_n >= 0.50) {
-                uint32_t tot = c_arr[i][0] + c_arr[i][1] + c_arr[i][2] + c_arr[i][3];
-                const double amb = 0.25 * double(v_arr[i] - tot);
-                const double inv_c = 1.0 / double(v_arr[i]);
-                double H = 0.0;
-                for (int b = 0; b < 4; ++b) {
-                    double eff = double(c_arr[i][b]) + amb;
-                    if (eff > 0.0) {
-                        double p = eff * inv_c;
-                        H -= p * std::log2(p);
-                    }
-                }
-                if (H < 0.80) {
-                    cur++;
-                    if (cur > mx) mx = cur;
-                } else {
-                    cur = 0;
-                }
-            } else {
-                cur = 0;
-            }
-        }
-        return mx;
-    };
-
-    auto run_scan = [&](bool skip_high_n, uint64_t& out_accepted, uint64_t& out_raw) -> int {
-        uint32_t cnt[MAX_L][4]{}, prev_cnt[MAX_L][4]{};
-        uint32_t cov[MAX_L]{}, prev_cov[MAX_L]{};
-        uint64_t win_n = 0, prev_n = 0;
-        bool has_prev = false;
-        int best_run = 999999;
-        bool saw_any_win = false;
-        out_accepted = 0;
-        out_raw = 0;
-
-        auto flush_window = [&](uint64_t min_n) -> bool {
-            if (win_n < min_n) return false;
-            saw_any_win = true;
-            int mx = score_counts(cnt, cov, win_n);
-            if (mx < best_run) best_run = mx;
-            std::memset(cnt, 0, sizeof(cnt));
-            std::memset(cov, 0, sizeof(cov));
-            win_n = 0;
-            return best_run < 10;
-        };
-
-        auto observe_seq = [&](const std::string& seq) -> bool {
-            if (seq.empty()) return false;
-            out_raw++;
-            if (skip_high_n) {
-                size_t n_bad = 0;
-                for (char ch : seq) {
-                    if (ch == 'N' || ch == 'n') ++n_bad;
-                }
-                if (n_bad * 5 > seq.size()) return false;
-            }
-            const size_t lim = std::min<size_t>(seq.size(), MAX_L);
-            for (size_t i = 0; i < lim; ++i) {
-                cov[i]++;
-                switch (seq[i]) {
-                    case 'A': case 'a': cnt[i][0]++; break;
-                    case 'C': case 'c': cnt[i][1]++; break;
-                    case 'G': case 'g': cnt[i][2]++; break;
-                    case 'T': case 't': case 'U': case 'u': cnt[i][3]++; break;
-                    default: break;
-                }
-            }
-            win_n++;
-            out_accepted++;
-            if (win_n >= block_reads) {
-                if (!saw_any_win && !has_prev) {
-                    std::memcpy(prev_cnt, cnt, sizeof(cnt));
-                    std::memcpy(prev_cov, cov, sizeof(cov));
-                    prev_n = win_n;
-                    has_prev = true;
-                    std::memset(cnt, 0, sizeof(cnt));
-                    std::memset(cov, 0, sizeof(cov));
-                    win_n = 0;
-                    return false;
-                }
-                if (has_prev) {
-                    saw_any_win = true;
-                    int mx0 = score_counts(prev_cnt, prev_cov, prev_n);
-                    if (mx0 < best_run) best_run = mx0;
-                    has_prev = false;
-                    if (best_run < 10) {
-                        std::memset(cnt, 0, sizeof(cnt));
-                        std::memset(cov, 0, sizeof(cov));
-                        win_n = 0;
-                        return true;
-                    }
-                }
-                return flush_window(block_reads);
-            }
-            return false;
-        };
-
-        if (sampled_paths.size() == 1 && is_sra_file_path(sampled_paths[0])) {
-            SraLayout slay = inspect_sra_layout(sampled_paths[0]);
-            int seg = (sra_stream_idx == 1 && slay.is_paired) ? slay.seg1_idx : slay.seg0_idx;
-            if (seg < 0 || slay.num_spots == 0) return 0;
-            SraCursor cur;
-            cur.open(sampled_paths[0], /*need_qual=*/false, /*need_meta=*/true, 4ULL * 1024ULL * 1024ULL); cur.joined(slay);
-            const uint64_t lim_s = std::min<uint64_t>(max_reads * 5ULL, slay.num_spots);
-            std::string s0, q0, s1, q1;
-            for (uint64_t k = 0; k < lim_s && out_accepted < max_reads; ++k) {
-                if (!cur.read_spot(cur.first_row + static_cast<int64_t>(k), seg, -1, false, false, s0, q0, s1, q1)) break;
-                if (observe_seq(s0)) return best_run;
-            }
-        } else {
-            std::string id, seq, qual;
-            const size_t n_files = sampled_paths.size();
-            const uint64_t per_clean_lim = std::max<uint64_t>(1ULL, (max_reads + n_files - 1ULL) / n_files);
-            const uint64_t per_raw_lim = std::max<uint64_t>(200000ULL / n_files, per_clean_lim * 5ULL);
-            for (const auto& fp : sampled_paths) {
-                if (out_accepted >= max_reads) break;
-                const uint64_t file_clean_start = out_accepted;
-                uint64_t file_raw = 0;
-                GzFastqReader fr(fp);
-                while (out_accepted < max_reads &&
-                       (out_accepted - file_clean_start) < per_clean_lim &&
-                       file_raw < per_raw_lim &&
-                       fr.next_read(id, seq, qual)) {
-                    file_raw++;
-                    if (observe_seq(seq)) return best_run;
-                }
-            }
-        }
-        if (has_prev) {
-            for (size_t i = 0; i < MAX_L; ++i) {
-                cov[i] += prev_cov[i];
-                for (int b = 0; b < 4; ++b) cnt[i][b] += prev_cnt[i][b];
-            }
-            win_n += prev_n;
-            has_prev = false;
-            flush_window(20ULL);
-        } else if (win_n >= (saw_any_win ? 400ULL : 20ULL)) {
-            flush_window(saw_any_win ? 400ULL : 20ULL);
-        }
-        return saw_any_win ? best_run : 0;
-    };
-
-    try {
-        uint64_t clean_n = 0, raw_n = 0;
-        int res = run_scan(/*skip_high_n=*/true, clean_n, raw_n);
-        // Match Python _read_fq_paired_sample raw-read fallback when almost every read has >20% N.
-        if (raw_n == 0ULL) return -1;
-        if (clean_n < std::min<uint64_t>(500ULL, raw_n) && raw_n >= 20ULL) {
-            uint64_t fb_acc = 0, fb_raw = 0;
-            res = run_scan(/*skip_high_n=*/false, fb_acc, fb_raw);
-        }
-        return res;
-    } catch (...) {
-        return -1;
-    }
-}
-
-// Single-pass streaming FASTQ preflight probe (works on .fastq.gz, .fastq, FIFOs, and stdin "-").
-// Reads at most max_reads records/pairs, strictly validates zlib CRC32/ISIZE and 4-line FASTQ
-// structure, computes exact read-length quantiles & dead-cycle-N positions, and returns sampled
-// pilot reads in memory so Python chemistry inference never reopens the stream.
+// Preflight of a library (.fastq.gz, .fastq, FIFOs, stdin "-", local .sra): reads at most max_reads spots, validates zlib
+// CRC32/ISIZE and 4-line FASTQ structure, computes read-length quantiles and cycles that read N, and reads the layout from a
+// pilot of whole spots. The pilot's two reads are returned as well, so that nothing is read twice; without need_pilot only if
+// the layout names nothing.
 int vernier_probe_fastqs(
     const char* r1_paths_nl,
     const char* r2_paths_nl,
     uint64_t max_reads,
-    uint64_t pilot_cap,
+    int n_threads,
+    int need_pilot,
     char** stats_json_out,
     char** pilot_blob_out
 ) {
-    vernier_pin_glibc_mmap_threshold();
     if (stats_json_out) *stats_json_out = nullptr;
     if (pilot_blob_out) *pilot_blob_out = nullptr;
     if (max_reads == 0) max_reads = 100000;
-    if (pilot_cap == 0) pilot_cap = 15000;
-    pilot_cap = std::min<uint64_t>(pilot_cap, 200000);
+#if defined(__GLIBC__)
+    vernier_pin_glibc_mmap_threshold();
+#endif
 
-    auto split_nl = [](const char* s) -> std::vector<std::string> {
-        std::vector<std::string> out;
-        if (!s || !*s) return out;
-        std::string cur;
-        for (const char* p = s; *p; ++p) {
-            if (*p == '\n') {
-                if (!cur.empty()) out.push_back(cur);
-                cur.clear();
-            } else {
-                cur.push_back(*p);
-            }
-        }
-        if (!cur.empty()) out.push_back(cur);
-        return out;
-    };
-
-    const std::vector<std::string> r1_paths = split_nl(r1_paths_nl);
-    const std::vector<std::string> r2_paths = split_nl(r2_paths_nl);
+    const std::vector<std::string> r1_paths = split_str(r1_paths_nl ? r1_paths_nl : "", '\n');
+    const std::vector<std::string> r2_paths = split_str(r2_paths_nl ? r2_paths_nl : "", '\n');
     bool is_paired = !r2_paths.empty();
-    const bool is_sra_input = (!is_paired && r1_paths.size() == 1 && is_sra_file_path(r1_paths[0]));
-    uint64_t sra_num_spots = 0;
-    bool sra_has_quality = false;
-    std::vector<SraSegmentInfo> sra_segments;
-    std::vector<int> sra_join;
-    int sra_seg0 = 0, sra_seg1 = -1;
+    const bool is_sra_input = !is_paired && r1_paths.size() == 1 && is_sra_file_path(r1_paths[0]);
 
-    static constexpr size_t MAX_CYCLE_TRACK = 200;
-    struct StreamAcc {
-        bool saw_gzip = false;
-        bool saw_plain = false;
-        uint64_t total_bases = 0;
-        uint64_t total_n = 0;
+    static constexpr size_t CYCLES = 200;
+    struct StreamStats {
+        bool gzip = false;
+        uint64_t bases = 0, n = 0;
         std::vector<uint32_t> lens;
-        uint64_t cyc_cov[MAX_CYCLE_TRACK]{};
-        uint64_t cyc_n[MAX_CYCLE_TRACK]{};
-
-        void observe(const std::string& seq) {
-            const size_t L = seq.size();
-            lens.push_back(static_cast<uint32_t>(L));
-            total_bases += L;
-            const size_t lim = std::min(L, MAX_CYCLE_TRACK);
-            for (size_t i = 0; i < lim; ++i) {
-                cyc_cov[i]++;
-                if (seq[i] == 'N') { cyc_n[i]++; total_n++; }
-            }
-            for (size_t i = lim; i < L; ++i) {
-                if (seq[i] == 'N') total_n++;
-            }
+        std::array<uint64_t, CYCLES> seen{}, blank{};
+        void observe(const std::string& s) {
+            lens.push_back(uint32_t(s.size())); bases += s.size();
+            for (size_t i = 0; i < s.size(); ++i) { const bool is_n = s[i] == 'N'; n += is_n; if (i < CYCLES) { ++seen[i]; blank[i] += is_n; } }
+        }
+        std::string json() {
+            std::sort(lens.begin(), lens.end());
+            auto at = [&](double q) { return lens.empty() ? 0U : lens[size_t(double(lens.size() - 1) * q)]; };
+            const uint32_t med = lens.empty() ? 0 : lens[lens.size() / 2];
+            std::ostringstream o;
+            o << "{\"is_gzip\":" << (gzip ? "true" : "false") << ",\"min\":" << at(0) << ",\"p10\":" << at(0.1) << ",\"median\":" << med << ",\"p90\":" << at(0.9) << ",\"max\":" << at(1)
+              << ",\"n_fraction\":" << (bases ? double(n) / double(bases) : 0.0) << ",\"dead_cycles\":[";
+            bool first = true;
+            for (size_t i = 0; i < std::min<size_t>(med, CYCLES); ++i) if (2 * blank[i] >= seen[i] && seen[i]) { o << (first ? "" : ",") << i; first = false; }
+            o << "]}";
+            return o.str();
         }
     };
-
-    auto is_clean_seq = [](const std::string& s) -> bool {
-        if (s.empty()) return false;
-        size_t cnt[4] = {0, 0, 0, 0}, n_cnt = 0;
-        for (char c : s) {
-            switch (c) {
-                case 'A': cnt[0]++; break;
-                case 'C': cnt[1]++; break;
-                case 'G': cnt[2]++; break;
-                case 'T': cnt[3]++; break;
-                case 'N': n_cnt++; break;
-                default: break;
-            }
-        }
-        const size_t mx = std::max({cnt[0], cnt[1], cnt[2], cnt[3]});
-        return n_cnt * 5 <= s.size() && mx * 5 <= s.size() * 4;
-    };
-
-    StreamAcc acc0, acc1;
+    StreamStats stats[2];
+    std::vector<std::vector<std::string>> pilot;             // by read of the spot
+    PilotLayout layout;
+    SraLayout archive;
     uint64_t reads_inspected = 0;
-    bool header_ok = true;
-    bool ok = true;
-    bool file_not_found = false;
-    bool gzip_corrupt = false;
-    bool saw_skipped_n = false;
-    std::string term_reason = "eof_clean";
-    std::string err_msg;
-
-    std::vector<std::string> clean_s0, clean_s1, raw_s0, raw_s1;
-
-    auto format_stream_json = [](const StreamAcc& a) -> std::string {
-        uint32_t lmin = 0, lp10 = 0, lmed = 0, lp90 = 0, lmax = 0;
-        if (!a.lens.empty()) {
-            std::vector<uint32_t> sl = a.lens;
-            std::sort(sl.begin(), sl.end());
-            const size_t n = sl.size();
-            lmin = sl.front();
-            lmax = sl.back();
-            lp10 = sl[static_cast<size_t>((n - 1) * 0.10)];
-            lmed = sl[n / 2];
-            lp90 = sl[static_cast<size_t>((n - 1) * 0.90)];
-        }
-        const double n_frac = (a.total_bases > 0) ? (double(a.total_n) / double(a.total_bases)) : 0.0;
-        const size_t check_lim = std::min<size_t>(lmed > 0 ? lmed : 0, MAX_CYCLE_TRACK);
-        std::string dc = "[";
-        bool first = true;
-        for (size_t i = 0; i < check_lim; ++i) {
-            if (a.cyc_cov[i] > 0 && double(a.cyc_n[i]) / double(a.cyc_cov[i]) >= 0.50) {
-                if (!first) dc += ",";
-                dc += std::to_string(i);
-                first = false;
-            }
-        }
-        dc += "]";
-        std::ostringstream oss;
-        oss << "{\"is_gzip\":" << (a.saw_gzip ? "true" : "false")
-            << ",\"min\":" << lmin
-            << ",\"p10\":" << lp10
-            << ",\"median\":" << lmed
-            << ",\"p90\":" << lp90
-            << ",\"max\":" << lmax
-            << ",\"n_fraction\":" << n_frac
-            << ",\"dead_cycles\":" << dc << "}";
-        return oss.str();
-    };
+    bool header_ok = true, ok = true, file_not_found = false, gzip_corrupt = false;
+    std::string term_reason = "eof_clean", err_msg;
+    const int nt = n_threads > 0 ? n_threads : std::min(16, std::max(1, int(std::thread::hardware_concurrency())));
 
     try {
-        const size_t cap_r = static_cast<size_t>(std::min<uint64_t>(pilot_cap, max_reads));
-        clean_s0.reserve(cap_r);
-        raw_s0.reserve(cap_r);
         if (is_sra_input) {
-            SraLayout sra_lay = inspect_sra_layout(r1_paths[0]);
-            sra_num_spots = sra_lay.num_spots;
-            sra_has_quality = sra_lay.has_quality;
-            sra_segments = sra_lay.segments;
-            sra_join = sra_lay.join;
-            sra_seg0 = sra_lay.seg0_idx;
-            sra_seg1 = sra_lay.seg1_idx;
-            is_paired = sra_lay.is_paired;
-            if (is_paired) { clean_s1.reserve(cap_r); raw_s1.reserve(cap_r); }
-            if (sra_num_spots == 0) {
-                term_reason = "empty_input";
-            } else {
+            archive = inspect_sra_layout(r1_paths[0]);
+            is_paired = archive.is_paired;
+            std::vector<int> seg;
+            if (!archive.passes) for (const auto& s : archive.segments) if (s.median_len > 0) seg.push_back(int(s.seg_idx));
+            if (seg.empty()) seg.push_back(0);
+            pilot.resize(seg.size());
+            if (archive.num_spots == 0) term_reason = "empty_input";
+            else {
+                // From 64 places of the archive: reads of one corner of a flow cell, or of a sorted file, are no fair sample.
                 SraCursor cur;
-                cur.open(r1_paths[0], /*need_qual=*/false, /*need_meta=*/true, 8ULL * 1024ULL * 1024ULL); cur.joined(sra_lay);
-                const uint64_t to_read = std::min<uint64_t>(max_reads, sra_num_spots);
-                const uint64_t max_blks = std::max<uint64_t>(1ULL, pilot_cap / 2000ULL);
-                const uint64_t n_blk = (sra_num_spots > to_read && to_read >= 64ULL) ? std::min<uint64_t>(32ULL, max_blks) : 1ULL;
-                const uint64_t base_blk = to_read / n_blk;
-                const uint64_t rem_blk = to_read % n_blk;
-                const uint64_t stride_step = (n_blk > 1ULL && sra_num_spots > base_blk)
-                    ? ((sra_num_spots - base_blk) / (n_blk - 1ULL))
-                    : 0ULL;
-                std::string s0, q0, s1, q1;
-                for (uint64_t bi = 0; bi < n_blk; ++bi) {
-                    const uint64_t blk_len = base_blk + (bi < rem_blk ? 1ULL : 0ULL);
-                    const uint64_t blk_start = (n_blk == 1ULL)
-                        ? 0ULL
-                        : std::min<uint64_t>(sra_num_spots - blk_len, bi * stride_step);
-                    const size_t target_cap = static_cast<size_t>(
-                        std::min<uint64_t>(pilot_cap, (uint64_t(pilot_cap) * (bi + 1ULL) + n_blk - 1ULL) / n_blk)
-                    );
-                    for (uint64_t k = 0; k < blk_len; ++k) {
-                        int64_t rid = cur.first_row + static_cast<int64_t>(blk_start + k);
-                        if (!cur.read_spot(rid, sra_seg0, sra_seg1, false, false, s0, q0, s1, q1)) {
-                            throw std::runtime_error("libncbi-vdb: failed reading spot " + std::to_string(rid) + " in " + r1_paths[0]);
-                        }
-                        if (s0.empty() || (is_paired && s1.empty())) continue;
-                        reads_inspected++;
-                        acc0.observe(s0);
-                        if (is_paired) acc1.observe(s1);
-                        if (raw_s0.size() < target_cap) {
-                            raw_s0.push_back(s0);
-                            if (is_paired) raw_s1.push_back(s1);
-                        }
-                        if (clean_s0.size() < target_cap) {
-                            if (is_clean_seq(s0) && (!is_paired || is_clean_seq(s1))) {
-                                clean_s0.push_back(std::move(s0));
-                                if (is_paired) clean_s1.push_back(std::move(s1));
-                            } else {
-                                saw_skipped_n = true;
-                            }
-                        }
-                    }
+                cur.open(r1_paths[0], /*need_qual=*/false, /*need_meta=*/true, 8ULL << 20);
+                uint64_t bases = 1;                                                                  // a spot, of which a pilot keeps the longest pass
+                for (const auto& s : archive.segments) bases = archive.passes ? std::max<uint64_t>(bases, s.median_len) : bases + s.median_len;
+                const uint64_t want = std::min<uint64_t>({max_reads, uint64_t(layout::PILOT), layout::PILOT * layout::MOLECULE / bases + 1, archive.num_spots}), places = std::min<uint64_t>(64, want);
+                const uint64_t step = std::max<uint64_t>(1, std::min<uint64_t>(4, archive.num_spots / want));
+                std::vector<std::string> s;
+                for (uint64_t b = 0; b < places; ++b) for (uint64_t k = 0, n = want * (b + 1) / places - want * b / places; k < n; ++k) {
+                    const int64_t row = archive.first_row + int64_t(archive.num_spots / places * b + archive.num_spots % places * b / places + k * step);
+                    if (!cur.read_segments(row, s)) throw std::runtime_error("libncbi-vdb: failed reading spot " + std::to_string(row) + " in " + r1_paths[0]);
+                    if (archive.passes && !s.empty()) std::swap(s[0], *std::max_element(s.begin(), s.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); }));
+                    for (size_t q = 0; q < seg.size(); ++q) pilot[q].push_back(size_t(seg[q]) < s.size() ? std::move(s[size_t(seg[q])]) : std::string());
+                    ++reads_inspected;
                 }
-                term_reason = (sra_num_spots > max_reads) ? "early_stop_limit" : "eof_clean";
+                if (want < archive.num_spots) term_reason = "early_stop_limit";
+                if (seg.size() > 1) layout = read_pilot(pilot, nt);
+                for (auto& p : layout.tech) p.seg = seg[size_t(p.seg)];
+                if (layout.insert >= 0) layout.insert = seg[size_t(layout.insert)];
+                if (!layout.name.empty()) archive.choose(layout.reads());
+                for (size_t i = 0; i < pilot[0].size(); ++i) {                                        // the reads as they are handed on
+                    std::string r[2];
+                    for (int w = 0; w < (is_paired ? 2 : 1); ++w) for (const auto& p : archive.read[size_t(w)]) {
+                        std::string x = std::move(pilot[size_t(std::find(seg.begin(), seg.end(), p.seg) - seg.begin())][i]);
+                        if (p.width > 0) x.resize(size_t(p.width), 'N');
+                        r[w] += x;
+                    }
+                    for (int w = 0; w < (is_paired ? 2 : 1); ++w) { stats[w].observe(r[w]); pilot[size_t(w)][i] = std::move(r[w]); }
+                }
+                pilot.resize(is_paired ? 2 : 1);
             }
         } else {
-        if (is_paired) { clean_s1.reserve(cap_r); raw_s1.reserve(cap_r); }
-        size_t stdin_cnt = 0;
-        for (const auto& p : r1_paths) if (p == "-") stdin_cnt++;
-        for (const auto& p : r2_paths) if (p == "-") stdin_cnt++;
-        if (stdin_cnt > 1) {
-            ok = false;
-            header_ok = false;
-            term_reason = "truncated_or_corrupt";
-            err_msg = "Cannot read multiple FASTQ streams from stdin ('-')";
-        } else if (r1_paths.empty() || (is_paired && r1_paths.size() != r2_paths.size())) {
-            ok = false;
-            header_ok = false;
-            term_reason = "truncated_or_corrupt";
-            err_msg = "Invalid input FASTQ list";
-        } else {
+            size_t from_stdin = 0;
+            for (const auto* v : {&r1_paths, &r2_paths}) from_stdin += size_t(std::count(v->begin(), v->end(), "-"));
+            if (from_stdin > 1 || r1_paths.empty() || (is_paired && r1_paths.size() != r2_paths.size())) {
+                header_ok = false;
+                throw std::runtime_error(from_stdin > 1 ? "Cannot read multiple FASTQ streams from stdin ('-')" : "Invalid input FASTQ list");
+            }
+            const int reads = is_paired ? 2 : 1;
+            pilot.resize(size_t(reads));
+            uint64_t step = 1, held = 0;                                                             // one spot in so many joins the pilot; its bases
             bool hit_limit = false;
-            for (size_t fi = 0; fi < r1_paths.size() && ok && !hit_limit; ++fi) {
-                const bool non_seek0 = is_non_seekable_path(r1_paths[fi]);
-                const bool non_seek1 = is_paired ? is_non_seekable_path(r2_paths[fi]) : false;
-                if (!non_seek0 && r1_paths[fi] != "-") {
+            for (size_t f = 0; f < r1_paths.size() && ok; ++f) {
+                // Every file has its share: lanes and runs of one library differ in quality, not in layout.
+                const uint64_t limit = reads_inspected + (max_reads - reads_inspected + r1_paths.size() - f - 1) / (r1_paths.size() - f);
+                std::unique_ptr<GzFastqReader> in[2]; bool seekable[2] = {true, true};
+                for (int w = 0; w < reads; ++w) {
+                    const std::string& p = (w ? r2_paths : r1_paths)[f];
                     struct stat st{};
-                    if (::stat(r1_paths[fi].c_str(), &st) != 0) {
-                        file_not_found = true;
-                        throw std::runtime_error("Cannot open FASTQ: " + r1_paths[fi]);
+                    seekable[w] = !is_non_seekable_path(p);
+                    if (seekable[w] && p != "-" && ::stat(p.c_str(), &st) != 0) { file_not_found = true; throw std::runtime_error("Cannot open FASTQ: " + p); }
+                    in[w] = std::make_unique<GzFastqReader>(p);
+                    stats[w].gzip |= in[w]->is_gz;
+                }
+                std::string id[2], s[2], q[2];
+                while (reads_inspected < limit) {
+                    bool more[2] = {false, false};
+                    for (int w = 0; w < reads; ++w) more[w] = in[w]->next_read_strict(id[w], s[w], q[w]);
+                    if (is_paired && more[0] != more[1]) { ok = header_ok = false; term_reason = "mate_count_mismatch"; err_msg = "Paired FASTQ mate count mismatch within inspected prefix"; break; }
+                    if (!more[0]) break;
+                    for (int w = 0; w < reads; ++w) stats[w].observe(s[w]);
+                    if (reads_inspected++ % step == 0) for (int w = 0; w < reads; ++w) { held += s[w].size(); pilot[size_t(w)].push_back(std::move(s[w])); }
+                    if (const size_t n = pilot[0].size(); n == 2 * layout::PILOT || (n > 1 && held >= 2 * layout::PILOT * layout::MOLECULE)) {      // thin evenly, and take half as many from here on
+                        held = 0;
+                        for (auto& v : pilot) { for (size_t i = 0; 2 * i < n; ++i) { if (i) v[i] = std::move(v[2 * i]); held += v[i].size(); } v.resize((n + 1) / 2); }
+                        step *= 2;
                     }
                 }
-                if (is_paired && !non_seek1 && r2_paths[fi] != "-") {
-                    struct stat st{};
-                    if (::stat(r2_paths[fi].c_str(), &st) != 0) {
-                        file_not_found = true;
-                        throw std::runtime_error("Cannot open FASTQ: " + r2_paths[fi]);
-                    }
-                }
-                GzFastqReader f0(r1_paths[fi]);
-                if (f0.is_gz) acc0.saw_gzip = true; else acc0.saw_plain = true;
-                std::unique_ptr<GzFastqReader> f1;
-                if (is_paired) {
-                    f1 = std::make_unique<GzFastqReader>(r2_paths[fi]);
-                    if (f1->is_gz) acc1.saw_gzip = true; else acc1.saw_plain = true;
-                }
-
-                std::string id0, s0, q0, id1, s1, q1;
-                while (reads_inspected < max_reads) {
-                    bool ok0 = f0.next_read_strict(id0, s0, q0);
-                    if (!is_paired) {
-                        if (!ok0) break;
-                        acc0.observe(s0);
-                        if (raw_s0.size() < pilot_cap) raw_s0.push_back(s0);
-                        if (clean_s0.size() < pilot_cap) {
-                            if (is_clean_seq(s0)) clean_s0.push_back(std::move(s0));
-                            else saw_skipped_n = true;
-                        }
-                        reads_inspected++;
-                    } else {
-                        bool ok1 = f1->next_read_strict(id1, s1, q1);
-                        if (!ok0 && !ok1) break;
-                        if (ok0 != ok1) {
-                            ok = false;
-                            header_ok = false;
-                            term_reason = "mate_count_mismatch";
-                            err_msg = "Paired FASTQ mate count mismatch within inspected prefix";
-                            break;
-                        }
-                        acc0.observe(s0);
-                        acc1.observe(s1);
-                        if (raw_s0.size() < pilot_cap) { raw_s0.push_back(s0); raw_s1.push_back(s1); }
-                        if (clean_s0.size() < pilot_cap) {
-                            if (is_clean_seq(s0) && is_clean_seq(s1)) {
-                                clean_s0.push_back(std::move(s0));
-                                clean_s1.push_back(std::move(s1));
-                            } else {
-                                saw_skipped_n = true;
-                            }
-                        }
-                        reads_inspected++;
-                    }
-                }
-
-                if (ok && reads_inspected >= max_reads) {
-                    bool eof0 = f0.check_eof_at_limit(!non_seek0);
-                    bool eof1 = is_paired ? f1->check_eof_at_limit(!non_seek1) : true;
-                    if (is_paired && (eof0 != eof1) && !non_seek0 && !non_seek1) {
-                        ok = false;
-                        header_ok = false;
-                        term_reason = "mate_count_mismatch";
-                        err_msg = "Paired FASTQ mate count mismatch at inspection limit";
-                    } else if (!(eof0 && eof1) || (fi + 1 < r1_paths.size())) {
-                        hit_limit = true;
-                    }
+                if (ok && reads_inspected >= limit) {
+                    bool eof[2] = {true, true};
+                    for (int w = 0; w < reads; ++w) eof[w] = in[w]->check_eof_at_limit(seekable[w]);
+                    if (is_paired && eof[0] != eof[1] && seekable[0] && seekable[1]) { ok = header_ok = false; term_reason = "mate_count_mismatch"; err_msg = "Paired FASTQ mate count mismatch at inspection limit"; }
+                    else hit_limit |= !(eof[0] && eof[1]);
                 }
             }
-            if (ok) {
-                if (reads_inspected == 0) {
-                    term_reason = "empty_input";
-                } else if (hit_limit) {
-                    term_reason = "early_stop_limit";
-                } else {
-                    term_reason = "eof_clean";
-                }
-            }
-        }
+            if (ok) term_reason = reads_inspected == 0 ? "empty_input" : hit_limit ? "early_stop_limit" : "eof_clean";
+            if (ok && is_paired) layout = read_pilot(pilot, nt);
         }
     } catch (const std::exception& e) {
         ok = false;
         err_msg = e.what();
-        if (file_not_found) {
-            term_reason = "file_not_found";
-            header_ok = false;
-        } else {
-            term_reason = "truncated_or_corrupt";
-            if (err_msg.find("gzip") != std::string::npos || err_msg.find("zlib") != std::string::npos) {
-                gzip_corrupt = true;
-            } else if (err_msg.find("Malformed FASTQ") != std::string::npos ||
-                       err_msg.find("Truncated FASTQ") != std::string::npos) {
-                header_ok = false;
-            }
-        }
+        term_reason = file_not_found ? "file_not_found" : "truncated_or_corrupt";
+        gzip_corrupt = !file_not_found && (err_msg.find("gzip") != std::string::npos || err_msg.find("zlib") != std::string::npos);
+        header_ok = header_ok && !file_not_found && err_msg.find("Malformed FASTQ") == std::string::npos && err_msg.find("Truncated FASTQ") == std::string::npos;
     }
 
-    const bool any_gz = acc0.saw_gzip || acc1.saw_gzip;
-    std::string gz_eof_json = "null";
-    if (gzip_corrupt) {
-        gz_eof_json = "false";
-    } else if (any_gz && ok && (term_reason == "eof_clean" || term_reason == "empty_input")) {
-        gz_eof_json = "true";
-    } else if (any_gz && !ok && term_reason == "truncated_or_corrupt") {
-        gz_eof_json = "false";
-    }
-
-    const bool use_clean = clean_s0.size() >= std::min<size_t>(500, raw_s0.size());
-    const auto& out0 = use_clean ? clean_s0 : raw_s0;
-    const auto& out1 = use_clean ? clean_s1 : raw_s1;
-    const bool skipped_n_head = use_clean && saw_skipped_n;
-
+    const bool any_gz = stats[0].gzip || stats[1].gzip;
+    const char* gzip_eof = gzip_corrupt ? "false" : any_gz && ok && (term_reason == "eof_clean" || term_reason == "empty_input") ? "true" : any_gz && !ok && term_reason == "truncated_or_corrupt" ? "false" : "null";
     std::string pilot_blob;
-    if (ok && reads_inspected > 0) {
-        size_t est = 0;
-        for (size_t i = 0; i < out0.size(); ++i) est += out0[i].size() + (is_paired ? out1[i].size() + 2 : 1);
-        pilot_blob.reserve(est + 16);
-        for (size_t i = 0; i < out0.size(); ++i) {
-            pilot_blob.append(out0[i]);
-            if (is_paired) {
-                pilot_blob.push_back('\t');
-                pilot_blob.append(out1[i]);
-            }
-            pilot_blob.push_back('\n');
-        }
+    if (pilot_blob_out && ok && reads_inspected > 0 && (need_pilot || layout.name.empty())) for (size_t i = 0; i < pilot[0].size(); ++i) {
+        pilot_blob += pilot[0][i];
+        if (is_paired) { pilot_blob += '\t'; pilot_blob += pilot[1][i]; }
+        pilot_blob += '\n';
     }
-
+    std::vector<std::vector<std::string>>().swap(pilot);
     std::ostringstream js;
-    std::string segs_js = "null";
-    if (is_sra_input) {
-        std::ostringstream sso;
-        sso << "[";
-        for (size_t i = 0; i < sra_segments.size(); ++i) {
-            if (i > 0) sso << ",";
-            sso << "{\"index\":" << sra_segments[i].seg_idx
-                << ",\"median_len\":" << sra_segments[i].median_len
-                << ",\"type\":\"" << ((sra_segments[i].read_type & 1u) ? "biological" : "technical") << "\""
-                << ",\"selected\":" << ((static_cast<int>(sra_segments[i].seg_idx) == sra_seg0 || static_cast<int>(sra_segments[i].seg_idx) == sra_seg1 || std::count(sra_join.begin(), sra_join.end(), int(sra_segments[i].seg_idx))) ? "true" : "false")
-                << "}";
+    js << "{\"ok\":" << (ok ? "true" : "false") << ",\"is_paired\":" << (is_paired ? "true" : "false") << ",\"is_sra\":" << (is_sra_input ? "true" : "false")
+       << ",\"num_spots\":" << (is_sra_input && ok ? std::to_string(archive.num_spots) : "null")
+       << ",\"sra_has_quality\":" << (is_sra_input && ok ? (archive.has_quality ? "true" : "false") : "null") << ",\"sra_segments\":";
+    if (!is_sra_input) js << "null";
+    else {
+        js << "[";
+        for (size_t i = 0; i < archive.segments.size(); ++i) {
+            const auto& s = archive.segments[i]; bool chosen = false;
+            for (const auto& r : archive.read) for (const auto& p : r) chosen |= p.seg == int(s.seg_idx);
+            js << (i ? "," : "") << "{\"index\":" << s.seg_idx << ",\"median_len\":" << s.median_len << ",\"type\":\"" << ((s.read_type & 1u) ? "biological" : "technical") << "\",\"selected\":" << (chosen ? "true" : "false") << "}";
         }
-        sso << "]";
-        segs_js = sso.str();
+        js << "]";
     }
-    js << "{\"ok\":" << (ok ? "true" : "false")
-       << ",\"is_paired\":" << (is_paired ? "true" : "false")
-       << ",\"is_sra\":" << (is_sra_input ? "true" : "false")
-       << ",\"num_spots\":" << (is_sra_input && ok ? std::to_string(sra_num_spots) : std::string("null"))
-       << ",\"sra_has_quality\":" << (is_sra_input && ok ? (sra_has_quality ? "true" : "false") : std::string("null"))
-       << ",\"sra_segments\":" << segs_js
-       << ",\"reads_inspected\":" << reads_inspected
-       << ",\"max_reads_limit\":" << max_reads
-       << ",\"header_ok\":" << (header_ok ? "true" : "false")
-       << ",\"gzip_eof_clean\":" << gz_eof_json
-       << ",\"termination_reason\":\"" << json_escape(term_reason) << "\""
-       << ",\"skipped_n_head\":" << (skipped_n_head ? "true" : "false")
-       << ",\"error\":" << (err_msg.empty() ? "null" : ("\"" + json_escape(err_msg) + "\""))
-       << ",\"streams\":[" << format_stream_json(acc0);
-    if (is_paired) js << "," << format_stream_json(acc1);
+    js << ",\"reads_inspected\":" << reads_inspected << ",\"max_reads_limit\":" << max_reads << ",\"header_ok\":" << (header_ok ? "true" : "false") << ",\"gzip_eof_clean\":" << gzip_eof
+       << ",\"termination_reason\":\"" << json_escape(term_reason) << "\",\"error\":" << (err_msg.empty() ? "null" : "\"" + json_escape(err_msg) + "\"")
+       << ",\"layout\":" << (is_paired && ok && reads_inspected > 0 ? layout.json() : "null") << ",\"streams\":[" << stats[0].json();
+    if (is_paired) js << "," << stats[1].json();
     js << "]}";
-
     if (stats_json_out) *stats_json_out = dup_cstr(js.str());
     if (pilot_blob_out) *pilot_blob_out = dup_cstr(pilot_blob);
+    std::string().swap(pilot_blob);
+    for (int w = 0; w < 2; ++w) std::vector<uint32_t>().swap(stats[w].lens);
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
     return ok ? 0 : 1;
 }
 
@@ -2694,7 +2310,8 @@ const char* vernier_map_and_quantify_paired_ex(
     uint64_t spot_end,
     const char* emit_shard_path,
     const char* layout_json_cstr,
-    const char* source_id_cstr
+    const char* source_id_cstr,
+    const char* segments_cstr
 ) {
     auto* vh = static_cast<VernierHandle*>(h);
     try {
@@ -2733,17 +2350,14 @@ const char* vernier_map_and_quantify_paired_ex(
         bool is_ss3 = false;
         std::string ss3_tag, ss3_spacer;
         int ss3_umi_len = 0, ss3_tag_stream = 0;
-        std::string stag_anc;
-        int stag_l_trim = 0, stag_l_cb = 0, stag_r_trim = 0, stag_r_cb = 0, stag_umi = 0;
-        bool is_stagger = false;
-        // Barcodes in several parts: "__LINKED__ <layout>" is learned again from the whole file before mapping, while
+        // Barcodes whose parts are held by linkers: "__LINKED__ <layout>" is learned again from the whole file before mapping, while
         // "__LINKED_AS_GIVEN__ <layout>" (a saved layout, shared by the shards of one library) is used unchanged.
         LinkedLayout linked;
         bool is_linked = false, linked_refit = false;
         for (const char* tag : {"__LINKED__ ", "__LINKED_AS_GIVEN__ "}) if (anchor_spec.rfind(tag, 0) == 0) {
             if (!linked.parse(anchor_spec.substr(std::strlen(tag)))) throw std::runtime_error("Unreadable linked-barcode layout");
             is_linked = true;
-            linked_refit = (tag[9] == '_'); // "__LINKED__ " refits over whole-file MinHashPilot; "__LINKED_AS_GIVEN__ " stays fixed
+            linked_refit = tag[9] == '_';
             anchor_spec.clear();
         }
         if (!anchor_spec.empty() && !is_smartseq) {
@@ -2754,12 +2368,7 @@ const char* vernier_map_and_quantify_paired_ex(
                 ss3_umi_len = std::stoi(parts[2]);
                 ss3_spacer = parts[3];
                 ss3_tag_stream = std::stoi(parts[4]);
-            } else if (parts.size() == 6) {
-                stag_anc = parts[0];
-                stag_l_trim = std::stoi(parts[1]); stag_l_cb = std::stoi(parts[2]);
-                stag_r_trim = std::stoi(parts[3]); stag_r_cb = std::stoi(parts[4]);
-                stag_umi = std::stoi(parts[5]); is_stagger = true;
-            }
+            } else throw std::runtime_error("This barcode layout was saved by an earlier version: probe the library again");
         }
 
         std::vector<std::pair<int, int>> cb_spans;
@@ -2837,7 +2446,7 @@ const char* vernier_map_and_quantify_paired_ex(
         uint64_t total_reads = 0, mapped_reads = 0, gene_assigned = 0;
         uint64_t n_spliced = 0, n_unspliced = 0, n_ambig = 0;
         uint64_t n_umi_reads = 0, n_internal_reads = 0;
-        const bool need_tech_q = is_ss3 || (!is_smartseq && (is_linked ? linked.ub > linked.ua : is_stagger ? stag_umi > 0 : umi_span.second > umi_span.first));
+        const bool need_tech_q = is_ss3 || (!is_smartseq && (is_linked ? linked.ub > linked.ua : umi_span.second > umi_span.first));
         const bool need_q1 = is_ss3 ? (ss3_tag_stream == 0) : (need_tech_q && (cb_stream == 0));
         const bool need_q2 = is_ss3 ? (ss3_tag_stream != 0) : (need_tech_q && (cb_stream != 0));
         bool umi_qual_uniform = false;
@@ -2947,22 +2556,11 @@ const char* vernier_map_and_quantify_paired_ex(
                     int well[16], u0 = 0, u1 = 0;
                     ok_cb = linked.decode(tech.data(), int(tech.size()), lw, lbuf, well, u0, u1);
                     if (ok_cb) {
-                        for (size_t pi = 0; pi < linked.parts.size(); ++pi) cb_tmp += linked.parts[pi].wells[size_t(well[pi])].seq;
+                        const auto& at = LinkedLayout::spans_tls();                          // of parts that draw on no list the read's own bases
+                        for (size_t pi = 0; pi < linked.parts.size(); ++pi)
+                            if (well[pi] >= 0) cb_tmp += linked.parts[pi].wells[size_t(well[pi])].seq; else cb_tmp.append(tech, size_t(at[pi].first), size_t(at[pi].second - at[pi].first));
                         umi_tmp.assign(tech, size_t(u0), size_t(u1 - u0));
                         if (u1 <= int(tech_q.size())) umiq_tmp.assign(tech_q, size_t(u0), size_t(u1 - u0));
-                    }
-                } else if (is_stagger) {
-                    size_t pos_a = tech.find(stag_anc);
-                    if (pos_a == std::string::npos || int(pos_a) < stag_l_trim + stag_l_cb ||
-                        pos_a + stag_anc.size() + stag_r_trim + stag_r_cb + stag_umi > tech.size()) ok_cb = false;
-                    else {
-                        cb_tmp.append(tech, pos_a - stag_l_trim - stag_l_cb, stag_l_cb);
-                        cb_tmp.append(tech, pos_a + stag_anc.size() + stag_r_trim, stag_r_cb);
-                        if (stag_umi > 0) {
-                            size_t u0 = pos_a + stag_anc.size() + stag_r_trim + stag_r_cb;
-                            umi_tmp.assign(tech, u0, stag_umi);
-                            if (u0 + stag_umi <= tech_q.size()) umiq_tmp.assign(tech_q, u0, stag_umi);
-                        }
                     }
                 } else {
                     for (auto& [a, b] : cb_spans) {
@@ -3315,6 +2913,7 @@ const char* vernier_map_and_quantify_paired_ex(
         if (is_sra) {
             const std::string& sra_path = r1_paths[0];
             SraLayout slay = inspect_sra_layout(sra_path);
+            if (segments_cstr && segments_cstr[0]) slay.choose(segments_cstr);
             if (!slay.is_paired && !is_smartseq) {
                 throw std::runtime_error("Input .sra archive has only 1 read segment (not paired): " + sra_path);
             }
@@ -3336,15 +2935,15 @@ const char* vernier_map_and_quantify_paired_ex(
                 ? std::min<uint64_t>(max_reads, slay.num_spots)
                 : slay.num_spots;
             const int cdna_seg = is_ss3
-                ? ((ss3_tag_stream == 0) ? slay.seg1_idx : slay.seg0_idx)
-                : (is_smartseq ? slay.seg0_idx : ((cb_stream == 0) ? slay.seg1_idx : slay.seg0_idx));
+                ? ((ss3_tag_stream == 0) ? (slay.is_paired ? 1 : -1) : 0)
+                : (is_smartseq ? 0 : ((cb_stream == 0) ? 1 : 0));
 
             const int p_nt = std::min<int>(nt, static_cast<int>(std::max<uint64_t>(1, pilot_end / 10000ULL)));
             std::vector<MinHashPilot> tls_mhp, tls_tech;
             tls_mhp.reserve(static_cast<size_t>(p_nt));
             for (int i = 0; i < p_nt; ++i) tls_mhp.emplace_back(1000);
-            if (linked_refit) for (int i = 0; i < p_nt; ++i) tls_tech.emplace_back(LinkedLayout::PILOT);
-            const int sra_ulen_chk = (!is_ss3 && !is_smartseq && !is_stagger && !is_linked && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
+            if (linked_refit) for (int i = 0; i < p_nt; ++i) tls_tech.emplace_back(layout::PILOT);
+            const int sra_ulen_chk = (!is_ss3 && !is_smartseq && !is_linked && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
             const uint64_t sra_full_umi_mask = (sra_ulen_chk > 0 && sra_ulen_chk <= 64) ? ((sra_ulen_chk == 64) ? ~0ULL : ((1ULL << sra_ulen_chk) - 1ULL)) : 0ULL;
             std::vector<uint64_t> tls_umi_acgt(static_cast<size_t>(p_nt), 0ULL);
             std::vector<uint8_t> tls_umi_any(static_cast<size_t>(p_nt), 0);
@@ -3367,12 +2966,12 @@ const char* vernier_map_and_quantify_paired_ex(
                     const uint64_t lo = begin + base, hi = std::min(end, lo + stride);
                     try {
                         auto& cur = readers[static_cast<size_t>(part)];
-                        if (!base) { cur.open(sra_path, /*need_qual=*/false, /*need_meta=*/true); cur.joined(slay); }
+                        if (!base) cur.open(sra_path, slay, /*need_qual=*/false);
                         std::string ps, pq, dummy1, dummy2;
                         auto& lm = tls_mhp[static_cast<size_t>(part)];
                         for (uint64_t idx_s = lo; idx_s < hi; ++idx_s) {
                             int64_t rid = slay.first_row + static_cast<int64_t>(idx_s);
-                            const int tech_seg_p = (!is_smartseq && !is_ss3) ? ((cb_stream == 0) ? slay.seg0_idx : slay.seg1_idx) : -1;
+                            const int tech_seg_p = (!is_smartseq && !is_ss3) ? ((cb_stream == 0) ? 0 : 1) : -1;
                             if (cur.read_spot(rid, cdna_seg, tech_seg_p, false, false, ps, pq, dummy1, dummy2)) {
                                 pilot_spots_read++;
                                 if (__builtin_expect(sra_full_umi_mask != 0ULL && tls_umi_acgt[static_cast<size_t>(part)] != sra_full_umi_mask, 0) &&
@@ -3436,9 +3035,9 @@ const char* vernier_map_and_quantify_paired_ex(
             }
             if (need_tech_q) {
                 SraCursor qcur;
-                qcur.open(sra_path, /*need_qual=*/true, /*need_meta=*/true, 1ULL << 20); qcur.joined(slay);
+                qcur.open(sra_path, slay, /*need_qual=*/true, 1ULL << 20);
                 uint8_t q_lo = 255, q_hi = 0; uint64_t q_cnt = 0;
-                const int tech_seg_q = need_q1 ? slay.seg0_idx : slay.seg1_idx;
+                const int tech_seg_q = need_q1 ? 0 : 1;
                 std::string qs_tmp, qq_tmp, d1_tmp, d2_tmp;
                 uint64_t q_end = std::min<uint64_t>(eff_spot_end, eff_spot_start + 4000ULL);
                 for (uint64_t rid = eff_spot_start; rid < q_end; ++rid) {
@@ -3469,7 +3068,7 @@ const char* vernier_map_and_quantify_paired_ex(
             std::sort(row_to_slot.begin(), row_to_slot.end());
             {   // the qualities of all copies of chosen pilot keys (exact canonical-min parity with FASTQ!)
                 SraCursor qcur;
-                qcur.open(sra_path, /*need_qual=*/true, /*need_meta=*/true, 4ULL << 20); qcur.joined(slay);
+                qcur.open(sra_path, slay, /*need_qual=*/true, 4ULL << 20);
                 calibration_quals.assign(pilot.size(), {});
                 std::string qs, qq, none_s, none_q;
                 for (const auto& [rid, i] : row_to_slot) {
@@ -3491,7 +3090,7 @@ const char* vernier_map_and_quantify_paired_ex(
             const int r_nt = std::min<int>(nt, static_cast<int>(std::max<uint64_t>(1, (eff_spot_end - eff_spot_start) / 4096ULL)));
             std::vector<SraCursor> cursors(static_cast<size_t>(r_nt));
             for (int i = 0; i < r_nt; ++i) {
-                cursors[static_cast<size_t>(i)].open(sra_path, /*need_qual=*/slay.has_quality || need_tech_q, /*need_meta=*/true, 16ULL * 1024ULL * 1024ULL); cursors[static_cast<size_t>(i)].joined(slay);
+                cursors[static_cast<size_t>(i)].open(sra_path, slay, /*need_qual=*/slay.has_quality || need_tech_q);
             }
             std::vector<PairBatch> t_batches(static_cast<size_t>(r_nt));
             for (auto& tb : t_batches) {
@@ -3523,7 +3122,7 @@ const char* vernier_map_and_quantify_paired_ex(
                         const auto& cur = cursors[static_cast<size_t>(part)];
                         for (uint64_t sp_i = lo; sp_i < hi; ++sp_i) {
                             int64_t rid = slay.first_row + static_cast<int64_t>(sp_i);
-                            if (!cur.read_spot(rid, slay.seg0_idx, slay.seg1_idx, slay.has_quality || need_q1, slay.has_quality || need_q2, s1, q1, s2, q2)) {
+                            if (!cur.read_spot(rid, 0, slay.is_paired ? 1 : -1, slay.has_quality || need_q1, slay.has_quality || need_q2, s1, q1, s2, q2)) {
                                 throw std::runtime_error("libncbi-vdb: read failed at spot " + std::to_string(rid));
                             }
                             lread++;
@@ -3636,14 +3235,14 @@ const char* vernier_map_and_quantify_paired_ex(
                 const auto& cdna_paths = is_ss3 ? ((ss3_tag_stream == 0) ? r2_paths : r1_paths) : (is_smartseq ? r1_paths : ((cb_stream == 0) ? r2_paths : r1_paths));
                 const auto& tech_paths = (cb_stream == 0) ? r1_paths : r2_paths;
                 const bool use_mol_dedup = (!is_smartseq && !is_ss3 && tech_paths.size() == cdna_paths.size());
-                const int ulen_chk = (!is_stagger && !is_linked && use_mol_dedup && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
+                const int ulen_chk = (!is_linked && use_mol_dedup && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
                 const uint64_t full_umi_mask = (ulen_chk > 0 && ulen_chk <= 64) ? ((ulen_chk == 64) ? ~0ULL : ((1ULL << ulen_chk) - 1ULL)) : 0ULL;
                 std::vector<uint64_t> tls_umi_acgt(static_cast<size_t>(nt), 0ULL);
                 std::vector<uint8_t> tls_umi_any(static_cast<size_t>(nt), 0);
                 std::vector<MinHashPilot> tls_mhp, tls_tech;
                 tls_mhp.reserve(static_cast<size_t>(nt));
                 for (int i = 0; i < nt; ++i) tls_mhp.emplace_back(1000);
-                if (linked_refit && use_mol_dedup) for (int i = 0; i < nt; ++i) tls_tech.emplace_back(LinkedLayout::PILOT);
+                if (linked_refit && use_mol_dedup) for (int i = 0; i < nt; ++i) tls_tech.emplace_back(layout::PILOT);
                     uint64_t seen = 0;
                 start_plan();
                 auto sample = [&](size_t n, const Blocks& cdna, const Blocks* tech) {
@@ -3927,7 +3526,10 @@ const char* vernier_merge_shards(
                         if (combined.layout_json[p] == '\\' && p + 1 < combined.layout_json.size()) { ++p; }
                         val.push_back(combined.layout_json[p++]);
                     }
-                    if (!val.empty() && merged_linked.parse(val)) { has_merged_linked = true; break; }
+                    if (val.empty()) continue;
+                    if (!merged_linked.parse(val)) throw std::runtime_error("Unreadable linked-barcode layout");
+                    has_merged_linked = true;
+                    break;
                 }
             }
             vh->last_qr = run_native_quantification(

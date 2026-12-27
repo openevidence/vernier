@@ -43,7 +43,7 @@ def test_fragments_of_one_molecule_are_not_two_molecules_of_a_cell(tmp_path):
             at = rng.randrange(810)
             pairs.append((_err(rng, head), cdna[at : at + 90]))
     rng.shuffle(pairs)
-    spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+    spec = infer_chemistry(_write(tmp_path, pairs))
     assert (spec.cb_spans, spec.umi_span) == ([(0, 16)], (16, 28))
 
 
@@ -51,7 +51,7 @@ def test_six_base_well_barcodes_behind_the_umi(tmp_path):
     rng = random.Random(2)
     wells = [_seq(rng, 6) for _ in range(96)]
     pairs = [(_err(rng, _seq(rng, 6) + rng.choice(wells)), _seq(rng, 75)) for _ in range(10000)]
-    spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+    spec = infer_chemistry(_write(tmp_path, pairs))
     assert (spec.cb_spans, spec.umi_span) == ([(6, 12)], (0, 6))
 
 
@@ -66,7 +66,7 @@ def test_the_primers_run_of_t_is_never_the_barcode(tmp_path, stray):
         run = "".join(rng.choice("ACG") if rng.random() < 0.06 else c for c in run)
         head = _seq(rng, rng.randrange(8, 26)) if rng.random() < stray else rng.choice(cells) + _seq(rng, 8)
         pairs.append((_err(rng, head + run + _seq(rng, 101))[:101], _seq(rng, 90)))
-    spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+    spec = infer_chemistry(_write(tmp_path, pairs))
     assert spec.cb_spans == [(0, 12)]
     assert spec.umi_span[0] == 12
 
@@ -81,7 +81,7 @@ def test_a_frequent_contaminant_does_not_lengthen_the_barcode(tmp_path):
         at = rng.randrange(6)
         head = stray[at : at + 15] if rng.random() < 1 / 12 else rng.choice(wells) + _seq(rng, 8)
         pairs.append((_err(rng, head), _seq(rng, 75)))
-    spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+    spec = infer_chemistry(_write(tmp_path, pairs))
     assert (spec.cb_spans, spec.umi_span) == ([(0, 7)], (7, 15))
 
 
@@ -90,7 +90,7 @@ def test_random_technical_reads_hold_no_barcode(tmp_path, seed):
     rng = random.Random(100 + seed)
     pairs = [(_seq(rng, 28), _seq(rng, 90)) for _ in range(10000)]
     try:
-        spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+        spec = infer_chemistry(_write(tmp_path, pairs))
     except ValueError:
         return
     assert not spec.cb_spans
@@ -106,7 +106,7 @@ def test_pieces_of_one_sequence_are_not_a_barcode(tmp_path):
         g, at = rng.choice(genes), int(810 * rng.random() ** 3)
         pairs.append((_seq(rng, 28), _err(rng, g[at : at + 90])))
     with pytest.raises(UnresolvedChemistryError):
-        infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+        infer_chemistry(_write(tmp_path, pairs))
 
 
 def test_a_barcode_position_that_hardly_varies_does_not_split_the_part(tmp_path):
@@ -120,7 +120,7 @@ def test_a_barcode_position_that_hardly_varies_does_not_split_the_part(tmp_path)
     for _ in range(12000):
         a, b, c = rng.choice(cells)
         pairs.append((_err(rng, _seq(rng, 10) + a + l1 + b + l2 + c), _seq(rng, 75)))
-    spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+    spec = infer_chemistry(_write(tmp_path, pairs))
     assert spec.cb_spans == [(10, 18), (30, 38), (50, 58)] and spec.umi_span == (0, 10)
 
 
@@ -137,5 +137,5 @@ def test_barcode_in_one_of_two_kinds_of_reads(tmp_path):
         head = front + a + l1 + b + l2 + c + _seq(rng, 8) + "T" * 20 + _seq(rng, 40)
         cdna = back + _seq(rng, 106)
         pairs.append((_err(rng, head), _err(rng, cdna)) if rng.random() < 0.5 else (_err(rng, cdna), _err(rng, head)))
-    spec = infer_chemistry(_write(tmp_path, pairs), native_index=_Maps())
+    spec = infer_chemistry(_write(tmp_path, pairs))
     assert spec.cb_spans == [(30, 40), (44, 54), (58, 68)] and spec.umi_span == (68, 76)

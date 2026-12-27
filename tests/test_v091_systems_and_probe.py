@@ -70,7 +70,7 @@ def test_v091_read_schedule_short_reads_and_thread_parity(tmp_path: Path):
     rep_seq1 = g1[50:125]
     rep_seq2 = g2[80:155]
     for i in range(6000):
-        cb = cells[i % len(cells)]
+        cb = rng.choice(cells)
         umi = _rand_dna(rng, 12)
         r1s.append(cb + umi)
         m = i % 5

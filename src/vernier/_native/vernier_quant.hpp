@@ -2195,23 +2195,24 @@ static inline QuantResult run_native_quantification(
     if (linked != nullptr && linked->parts.size() >= 2 && !acc.cb_counts.empty()) {
         // Full-library partner merge on exact whole-library barcode counts (100% read-order, thread, and shard invariant).
         const size_t P = linked->parts.size();
+        // Only the first part may have wells of several lengths: what the others leave of a barcode is its.
         std::vector<size_t> part_lens(P, 0);
-        size_t total_len = 0;
-        bool fixed_parts = true;
+        size_t others = 0;
+        bool listed = true;
         for (size_t x = 0; x < P; ++x) {
-            if (linked->parts[x].wells.empty()) { fixed_parts = false; break; }
+            if (linked->parts[x].wells.empty()) { listed = false; break; }
             part_lens[x] = linked->parts[x].wells[0].seq.size();
-            for (const auto& w : linked->parts[x].wells) if (w.seq.size() != part_lens[x]) { fixed_parts = false; break; }
-            total_len += part_lens[x];
+            if (x) others += part_lens[x];
         }
-        if (fixed_parts && total_len > 0) {
+        if (listed) {
             struct DecEntry { uint64_t pk; std::vector<int> wt; double cnt; };
             std::vector<DecEntry> dec;
             dec.reserve(acc.cb_counts.size());
             std::vector<int> wt(P);
             for (const auto& [pk, cnt] : acc.cb_counts) {
                 const std::string s = packed_dna_str(pk, acc.cb_fallback_pool);
-                if (s.size() != total_len) continue;
+                if (s.size() <= others) continue;
+                part_lens[0] = s.size() - others;
                 size_t off = 0;
                 bool ok = true;
                 for (size_t x = 0; x < P; ++x) {
@@ -2239,7 +2240,6 @@ static inline QuantResult run_native_quantification(
                 for (const auto& d : dec) {
                     bool moved_any = false;
                     std::string canon;
-                    canon.reserve(total_len);
                     for (size_t x = 0; x < P; ++x) {
                         int g = linked->parts[x].wells[size_t(d.wt[x])].same_as;
                         if (g >= 0 && g != d.wt[x]) moved_any = true;

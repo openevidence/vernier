@@ -1,4 +1,4 @@
-"""v0.6.2 regression tests: native fast non-RNA windowed scanner, single-mate .sra / layout-from
+"""v0.6.2 regression tests: transcripts that dominate a file and antibody tags, single-mate .sra / layout-from
 exit-3 guards, majority-zero-row invariance, and sorted-index column-shuffle invariance."""
 
 from __future__ import annotations
@@ -14,24 +14,12 @@ from vernier._native_bridge import call_cells_dm_gtest_native
 from vernier.pipeline import UnresolvedChemistryError, Vernier
 
 
-def test_v062_native_min_window_const_run_exact_parity_including_n_bases(tmp_path: Path):
-    """C++20 vernier_min_window_const_run matches Python _min_block_const_run bit-for-bit across
-    short, long, mixed-case, and 'N'-base (+0.25) FASTQ streams."""
-    from vernier._native_bridge import min_window_const_run_native
-    from vernier.chemistry import _bio_min_block_constant_run
-
-    rng = np.random.default_rng(2026062)
-    bases = np.array(list("ACGTN"))
-    seqs_clean = ["".join(rng.choice(bases[:4], size=60)) for _ in range(4500)]
-    seqs_handle = ["A" * 20 + "".join(rng.choice(bases[:4], size=40)) for _ in range(4500)]
-    seqs_n = ["N" * 6 + "A" * 14 + "".join(rng.choice(bases[:4], size=40)) for _ in range(4500)]
-    seqs_prefix = seqs_handle[:2200] + seqs_clean[2200:]
-    for idx, seqs in enumerate((seqs_clean, seqs_handle, seqs_n, seqs_prefix, ["ACGT" * 5] * 10)):
-        fq = tmp_path / f"cr_{idx}.fq"
-        fq.write_text("".join(f"@r{k}\n{s}\n+\n{'I' * len(s)}\n" for k, s in enumerate(seqs)))
-        py_val = _bio_min_block_constant_run(seqs, max_len=max(len(s) for s in seqs), block_reads=2000)
-        c_val = min_window_const_run_native([fq], sra_stream_idx=0, max_reads=160000, block_reads=2000)
-        assert c_val == py_val, f"Case {idx}: Native {c_val} != Python {py_val}"
+def _tag_reads(rng, n: int, length: int, lead: str = "") -> list[str]:
+    """Reads of a guide or tag library: a handle, one of fifty oligos of 20 bases, and what follows it."""
+    bases = np.array(list("ACGT"))
+    oligos = ["".join(rng.choice(bases, size=20)) for _ in range(50)]
+    head = lead + "ACGTACGTACGTACGTACGTAC"
+    return [head + oligos[rng.integers(50)] + "".join(rng.choice(bases, size=length - len(head) - 20)) for _ in range(n)]
 
 
 def test_v062_layout_from_exit3_refuses_without_allow_unbarcoded(tmp_path: Path):
@@ -84,13 +72,13 @@ def test_v062_majority_zero_row_and_sorted_index_col_shuffle_exact_invariance():
     X.sort_indices()
     obs = [f"BC{k:06d}" for k in range(X.shape[0])]
 
-    p0 = call_cells_dm_gtest_native(X, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs)
+    p0 = call_cells_dm_gtest_native(X, fdr_alpha=0.01, n_threads=4, obs_names=obs)
     assert int((p0[:n_cells] >= 0.5).sum()) >= 115
 
     Z = sp.csr_matrix((2 * X.shape[0], G), dtype=np.float32)
     Xz = sp.vstack([X, Z]).tocsr()
     obs_z = obs + [f"Z{k:06d}" for k in range(Z.shape[0])]
-    pz = call_cells_dm_gtest_native(Xz, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs_z)
+    pz = call_cells_dm_gtest_native(Xz, fdr_alpha=0.01, n_threads=4, obs_names=obs_z)
     assert float(np.abs(pz[:X.shape[0]] - p0).max()) == 0.0
     assert int((pz[X.shape[0]:] >= 0.5).sum()) == 0
 
@@ -98,13 +86,12 @@ def test_v062_majority_zero_row_and_sorted_index_col_shuffle_exact_invariance():
         cp = np.random.default_rng(100 + s).permutation(G)
         Xc = X[:, cp].tocsr()
         Xc.sort_indices()
-        pc = call_cells_dm_gtest_native(Xc, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs)
+        pc = call_cells_dm_gtest_native(Xc, fdr_alpha=0.01, n_threads=4, obs_names=obs)
         assert float(np.abs(pc - p0).max()) == 0.0, f"Sorted-index col shuffle {s} drifted: {float(np.abs(pc - p0).max())}"
 
 
 def test_v062_probe_rescues_prefix_biased_rna_85_to_98pct(tmp_path: Path):
-    """probe() wires cdna_const_run_cb so coordinate-sorted/duplicated prefixes at 85%-98% share
-    (np_init >= 120) return exit_code=0 matching detect_chemistry/map."""
+    """A file whose first reads are 90% one transcript (coordinate-sorted) is still gene expression."""
     from vernier import probe
 
     rng = np.random.default_rng(20260623)
@@ -128,36 +115,6 @@ def test_v062_probe_rescues_prefix_biased_rna_85_to_98pct(tmp_path: Path):
     p2.write_text("".join(r2_lines))
     pr = probe([p1, p2])
     assert pr["exit_code"] == 0, f"probe regressed on 90% prefix-biased RNA: {pr}"
-
-
-def test_v062_native_scanner_skips_n_burst_and_matches_under_4000_reads(tmp_path: Path):
-    """vernier_min_window_const_run skips >20%-N reads (preserving fixed-handle non-RNA refusal
-    under an all-N burst) and matches Python _bio_min_block_constant_run across 2000..4000 reads
-    and mixed-case bases."""
-    from vernier._native_bridge import min_window_const_run_native
-    from vernier.chemistry import _bio_min_block_constant_run, _is_clean_read
-
-    rng = np.random.default_rng(20260624)
-    bases = np.array(list("ACGT"))
-    # 1. Fixed-handle feature-barcode stream with 30% all-N burst in the first 2,000 reads!
-    handle = "ACGTACGTACGTACGTACGTAC"
-    seqs_nburst = (["N" * 60] * 600) + [handle + "".join(rng.choice(bases, size=38)) for _ in range(4400)]
-    fq1 = tmp_path / "nburst.fq"
-    fq1.write_text("".join(f"@r{k}\n{s}\n+\n{'I' * len(s)}\n" for k, s in enumerate(seqs_nburst)))
-    clean_seqs = [s for s in seqs_nburst if _is_clean_read(s)]
-    c1 = min_window_const_run_native([fq1], sra_stream_idx=0, max_reads=160000, block_reads=2000)
-    p1 = _bio_min_block_constant_run(clean_seqs, max_len=60, block_reads=2000)
-    assert c1 == p1 and c1 >= 20, f"N-burst bypassed native scanner: c={c1}, py={p1}"
-
-    # 2. 2000 <= n < 4000 (2,200 handle + 400 clean = 2,600) & mixed-case exact parity!
-    seqs_mid = [handle.lower() + "".join(rng.choice(bases, size=38)) for _ in range(2200)] + [
-        "".join(rng.choice(bases, size=60)) for _ in range(400)
-    ]
-    fq2 = tmp_path / "mid2600.fq"
-    fq2.write_text("".join(f"@r{k}\n{s}\n+\n{'I' * len(s)}\n" for k, s in enumerate(seqs_mid)))
-    c2 = min_window_const_run_native([fq2], sra_stream_idx=0, max_reads=160000, block_reads=2000)
-    p2 = _bio_min_block_constant_run(seqs_mid, max_len=60, block_reads=2000)
-    assert c2 == p2, f"n=2600 mixed-case parity failed: c={c2}, py={p2}"
 
 
 def test_v062_per_lane_fastq_shards_never_double_count_dead_umi_cycle(tmp_path: Path):
@@ -207,8 +164,7 @@ def test_v062_per_lane_fastq_shards_never_double_count_dead_umi_cycle(tmp_path: 
 
 
 def test_v062_multilane_probe_rescues_lane1_170k_prefix_when_lane2_is_clean(tmp_path: Path):
-    """Multi-lane vernier_min_window_const_run allocates an equal read quota per lane so a
-    170k-read duplicate prefix in lane 1 does not starve clean RNA in lane 2."""
+    """Every lane gives the pilot its share, so 170,000 reads of one transcript in lane 1 do not hide the RNA of lane 2."""
     from vernier import probe
 
     rng = np.random.default_rng(20260626)
@@ -237,11 +193,11 @@ def test_v062_multilane_probe_rescues_lane1_170k_prefix_when_lane2_is_clean(tmp_
     pr = probe([[p1a, p2a], [p1b, p2b]])
     assert pr["exit_code"] == 0, f"Multi-lane probe starved lane 2: {pr}"
     # Verify a true 2-lane fixed-handle feature-barcode library is still cleanly refused (exit_code=3)!
-    fb_h = "ACGTACGTACGTACGTACGTAC"
+    fb_reads = _tag_reads(rng, 6000, 60)
     fb1a, fb1b = tmp_path / "FB1_R1.fq", tmp_path / "FB1_R2.fq"
     fb2a, fb2b = tmp_path / "FB2_R1.fq", tmp_path / "FB2_R2.fq"
     fb_r1 = "".join(f"@f{i}\n{cbs[i % 400]}{umis_l1[i % 2000]}\n+\n{'I' * 28}\n" for i in range(6000))
-    fb_r2 = "".join(f"@f{i}\n{fb_h}{r2_rand[i % 2000][:38]}\n+\n{'I' * 60}\n" for i in range(6000))
+    fb_r2 = "".join(f"@f{i}\n{fb_reads[i]}\n+\n{'I' * 60}\n" for i in range(6000))
     fb1a.write_text(fb_r1); fb1b.write_text(fb_r2)
     fb2a.write_text(fb_r1); fb2b.write_text(fb_r2)
     pr_fb = probe([[fb1a, fb2a], [fb1b, fb2b]])
@@ -273,39 +229,41 @@ def test_v062_layout_from_exit_code_null_and_single_mate_sra_guard(tmp_path: Pat
 
     fake_sra = tmp_path / "single_mate.sra"
     fake_sra.write_bytes(b"NCBI.sra")
-    monkeypatch.setattr(v, "detect_chemistry", lambda *_a, **_kw: ChemistrySpec(mode="single_end_no_cb", cb_stream=0, cdna_stream=0, cb_spans=[], umi_span=None, cb_len=0, umi_len=0))
+    monkeypatch.setattr(Vernier, "detect_chemistry", staticmethod(lambda *_a, **_kw: ChemistrySpec(mode="single_end_no_cb", cb_stream=0, cdna_stream=0, cb_spans=[], umi_span=None, cb_len=0, umi_len=0)))
     with pytest.raises(UnresolvedChemistryError) as exc:
         v.map_and_quantify(fake_sra, allow_unbarcoded=False)
     assert exc.value.exit_code == 3
     assert exc.value.status == "single_mate_only"
 
+    # Long reads are mapped from FASTQ: an archive of them is refused for that, not for a lack of cDNA.
+    monkeypatch.setattr(Vernier, "detect_chemistry", staticmethod(lambda *_a, **_kw: ChemistrySpec(mode="long_read_single", cb_stream=0, cdna_stream=0, cb_len=16, umi_len=12, anchor_seq="GACGCTCTTCCGATCT", anchor_relative=True)))
+    with pytest.raises(UnresolvedChemistryError, match="from FASTQ only") as exc:
+        v.map_and_quantify(fake_sra)
+    assert exc.value.exit_code == 3 and exc.value.status == "long_reads_need_fastq"
 
-def test_v062_all_high_n_feature_barcode_still_refused_via_raw_fallback(tmp_path: Path):
-    """When every cDNA read has >20% N (e.g. 20 dead cycles out of 90) alongside a fixed handle,
-    vernier_min_window_const_run falls back to raw reads matching Python and refuses with exit 3."""
+
+def test_v062_all_high_n_feature_barcode_still_refused(tmp_path: Path):
+    """A tag library whose cDNA reads begin with 20 dead cycles out of 90 is refused with exit 3."""
     from vernier import probe
-    from vernier._native_bridge import min_window_const_run_native
 
     rng = np.random.default_rng(20260627)
     bases = np.array(list("ACGT"))
     cbs = ["".join(rng.choice(bases, size=16)) for _ in range(400)]
-    handle = "ACGTACGTACGTACGTACGTAC"
+    tags = _tag_reads(rng, 6000, 90, lead="N" * 20)
     r1_l, r2_l = [], []
     for i in range(6000):
         r1 = cbs[i % 400] + "".join(rng.choice(bases, size=12))
-        r2 = "N" * 20 + handle + "".join(rng.choice(bases, size=48))  # 20/90 = 22.2% N on EVERY read!
+        r2 = tags[i]
         r1_l.append(f"@r{i}\n{r1}\n+\n{'I' * 28}\n")
         r2_l.append(f"@r{i}\n{r2}\n+\n{'I' * 90}\n")
     p1, p2 = tmp_path / "hn_R1.fq", tmp_path / "hn_R2.fq"
     p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
-    assert min_window_const_run_native([p2], sra_stream_idx=0, max_reads=160000, block_reads=2000) >= 20
     pr = probe([p1, p2])
     assert pr["exit_code"] == 3, f"High-N feature-barcode library was accepted as RNA: {pr}"
 
 
-def test_v062_12_lane_prefix_biased_rna_matches_v061_8_file_stride(tmp_path: Path):
-    """With 12 file pairs each starting with 15,000 near-duplicate reads followed by diverse RNA,
-    sampling up to 8 strided lanes (20k reads/lane) matches v0.6.1 and returns exit_code=0."""
+def test_v062_12_lane_prefix_biased_rna_is_accepted(tmp_path: Path):
+    """Twelve lanes that each start with 15,000 reads of mostly one transcript are gene expression."""
     from vernier import probe
 
     rng = np.random.default_rng(20260628)
@@ -391,21 +349,20 @@ def test_v062_sra_dead_umi_cycle_recovery_and_mixed_shard_refusal(tmp_path: Path
 
 
 def test_v062_probe_piped_fifo_feature_barcode_still_refused(tmp_path: Path):
-    """Piped / FIFO feature-barcode inputs must not re-open an exhausted pipe via the native
-    scanner and must refuse with exit_code=3 just like regular files."""
+    """Tag libraries read from pipes are refused with exit_code=3 just like regular files."""
     import os, threading
     from vernier import probe
 
     rng = np.random.default_rng(20260629)
     bases = np.array(list("ACGT"))
     cbs = ["".join(rng.choice(bases, size=16)) for _ in range(400)]
-    handle = "ACGTACGTACGTACGTACGTAC"
+    tags = _tag_reads(rng, 6000, 60)
     r1_bytes = "".join(
         f"@r{i}\n{cbs[i % 400]}{''.join(rng.choice(bases, size=12))}\n+\n{'I' * 28}\n"
         for i in range(6000)
     ).encode()
     r2_bytes = "".join(
-        f"@r{i}\n{handle}{''.join(rng.choice(bases, size=38))}\n+\n{'I' * 60}\n"
+        f"@r{i}\n{tags[i]}\n+\n{'I' * 60}\n"
         for i in range(6000)
     ).encode()
     f1, f2 = tmp_path / "p1.fq", tmp_path / "p2.fq"
@@ -427,23 +384,22 @@ def test_v062_probe_piped_fifo_feature_barcode_still_refused(tmp_path: Path):
     assert pr["exit_code"] == 3, f"Piped FIFO feature-barcode library was accepted as RNA: {pr}"
 
 
-def test_v062_leading_330k_all_n_prefix_feature_barcode_still_refused(tmp_path: Path):
-    """A feature-barcode file starting with 330,000 all-N cDNA reads (>2x 160k budget, <5x cap)
-    followed by fixed-handle reads must still scan past the N prefix and refuse with exit 3."""
-    from vernier._native_bridge import min_window_const_run_native
+def test_v062_leading_330k_all_n_prefix_is_never_counted(tmp_path: Path):
+    """A tag library that begins with 330,000 cDNA reads of N alone is refused, never taken for gene expression."""
+    from vernier import probe
 
     rng = np.random.default_rng(20260630)
     bases = np.array(list("ACGT"))
-    handle = "ACGTACGTACGTACGTACGTAC"
-    fq = tmp_path / "n330k_fb.fq"
-    n_rec = "@n\n" + ("N" * 60) + "\n+\n" + ("I" * 60) + "\n"
-    fb_recs = [f"@f{i}\n{handle}{''.join(rng.choice(bases, size=38))}\n+\n{'I' * 60}\n" for i in range(4500)]
-    with open(fq, "w") as fh:
-        for _ in range(330):
-            fh.write(n_rec * 1000)
-        fh.writelines(fb_recs)
-    cr = min_window_const_run_native([fq], sra_stream_idx=0, max_reads=160000, block_reads=2000)
-    assert cr >= 20, f"330k all-N prefix caused scanner to miss fixed handle: cr={cr}"
+    cbs = ["".join(rng.choice(bases, size=16)) for _ in range(400)]
+    umis = ["".join(rng.choice(bases, size=12)) for _ in range(2000)]
+    tags = _tag_reads(rng, 4500, 60)
+    p1, p2 = tmp_path / "n330k_R1.fq", tmp_path / "n330k_R2.fq"
+    with open(p1, "w") as f1, open(p2, "w") as f2:
+        for i in range(334500):
+            f1.write(f"@r{i}\n{cbs[i % 400]}{umis[(7 * i) % 2000]}\n+\n{'I' * 28}\n")
+            f2.write(f"@r{i}\n{'N' * 60 if i < 330000 else tags[i - 330000]}\n+\n{'I' * 60}\n")
+    pr = probe([p1, p2])
+    assert pr["exit_code"] == 3, pr
 
 
 def test_v062_sorted_index_col_shuffle_with_tied_fractional_totals():
@@ -470,19 +426,11 @@ def test_v062_sorted_index_col_shuffle_with_tied_fractional_totals():
     X = sp.csr_matrix((np.array(w_val, np.float32), (r_idx, c_idx)), shape=(1320, G))
     X.sort_indices()
     obs = [f"BC{k:06d}" for k in range(1320)]
-    p0 = call_cells_dm_gtest_native(X, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs)
+    p0 = call_cells_dm_gtest_native(X, fdr_alpha=0.01, n_threads=4, obs_names=obs)
     for s in range(5):
         Y = X[:, np.random.default_rng(100 + s).permutation(G)].tocsr()
         Y.sort_indices()
-        py = call_cells_dm_gtest_native(Y, fdr_alpha=0.01, n_mc=512, mc_seed=42, n_threads=4, obs_names=obs)
+        py = call_cells_dm_gtest_native(Y, fdr_alpha=0.01, n_threads=4, obs_names=obs)
         assert float(np.abs(py - p0).max()) == 0.0
 
 
-def test_v062_empty_stream_returns_minus_one_never_zero_rna(tmp_path: Path):
-    """An empty FASTQ stream (raw_n == 0) must return -1 from vernier_min_window_const_run so an
-    exhausted pipe can never masquerade as diverse RNA (const_run == 0)."""
-    from vernier._native_bridge import min_window_const_run_native
-
-    empty_fq = tmp_path / "empty.fq"
-    empty_fq.write_text("")
-    assert min_window_const_run_native([empty_fq], sra_stream_idx=0, max_reads=160000, block_reads=2000) == -1

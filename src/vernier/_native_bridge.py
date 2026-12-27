@@ -150,19 +150,15 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
     ]
-    lib.vernier_fit_linked.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-    lib.vernier_fit_linked.restype = ctypes.c_void_p
+    lib.vernier_read_layout.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    lib.vernier_read_layout.restype = ctypes.c_void_p
     lib.vernier_free_cstr.argtypes = [ctypes.c_void_p]
     lib.vernier_free_cstr.restype = None
     lib.vernier_probe_fastqs.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.vernier_probe_fastqs.restype = ctypes.c_int
-    lib.vernier_min_window_const_run.argtypes = [
-        ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64,
-    ]
-    lib.vernier_min_window_const_run.restype = ctypes.c_int
     lib.vernier_index_signature.argtypes = [ctypes.c_void_p]
     lib.vernier_index_signature.restype = ctypes.c_char_p
     lib.vernier_map_and_quantify_paired_ex.argtypes = [
@@ -172,7 +168,7 @@ def get_lib() -> ctypes.CDLL:
         ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
         ctypes.c_char_p, ctypes.c_int,
         ctypes.c_uint64, ctypes.c_uint64,
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
     ]
     lib.vernier_map_and_quantify_paired_ex.restype = ctypes.c_char_p
     lib.vernier_merge_shards.argtypes = [
@@ -515,6 +511,7 @@ class NativeIndex:
         emit_shard_path: str | Path | None = None,
         layout_json: str = "{}",
         source_id: str = "",
+        segments: str = "",
     ):
         r1_s = ";".join(str(p) for p in r1_paths).encode()
         r2_s = (";".join(str(p) for p in r2_paths)).encode() if r2_paths else b""
@@ -536,7 +533,7 @@ class NativeIndex:
                 self._h, r1_s, r2_s, int(cb_stream), cb_s, umi_s, anchor_spec.encode(),
                 wl_b, int(protocol_strand), int(max_reads), int(n_threads),
                 str(out_sam).encode(), 1 if compute_isoforms else 0,
-                s_start, s_end, emit_b, layout_json.encode(), source_id.encode(),
+                s_start, s_end, emit_b, layout_json.encode(), source_id.encode(), segments.encode(),
             ).decode()
         finally:
             if wl_tmp is not None:
@@ -587,56 +584,59 @@ class NativeIndex:
 
 
 def probe_fastqs_native(
-    r1_paths: list[str],
-    r2_paths: list[str] | None = None,
+    r1_paths: Sequence[str | Path],
+    r2_paths: Sequence[str | Path] | None = None,
     max_reads: int = 100000,
-    pilot_cap: int = 15000,
+    n_threads: int = 0,
+    need_pilot: bool = True,
 ) -> tuple[dict, list[list[str]]]:
-    """Stream up to `max_reads` records via native C++ GzFastqReader with zero index loaded."""
+    """Read at most `max_reads` spots: statistics, among them the layout (see `read_layout_native`), and a pilot of the reads.
+
+    Without `need_pilot` the pilot is empty if the layout names a cell: no more is needed then, and the strings stay out of Python.
+    """
     lib = get_lib()
-    p1_b = "\n".join(str(p) for p in r1_paths).encode()
-    p2_b = ("\n".join(str(p) for p in r2_paths)).encode() if r2_paths else b""
-    stats_ptr = ctypes.c_void_p()
-    pilot_ptr = ctypes.c_void_p()
+    stats_ptr, pilot_ptr = ctypes.c_void_p(), ctypes.c_void_p()
     try:
         lib.vernier_probe_fastqs(
-            p1_b, p2_b, int(max_reads), int(pilot_cap),
+            "\n".join(map(str, r1_paths)).encode(), "\n".join(map(str, r2_paths or [])).encode(), int(max_reads), int(n_threads), int(need_pilot),
             ctypes.byref(stats_ptr), ctypes.byref(pilot_ptr),
         )
-        stats_raw = ctypes.cast(stats_ptr, ctypes.c_char_p).value if stats_ptr.value else b"{}"
-        pilot_raw = ctypes.cast(pilot_ptr, ctypes.c_char_p).value if pilot_ptr.value else b""
-        stats = json.loads(stats_raw.decode("utf-8"))
-        pilot_txt = pilot_raw.decode("utf-8")
+        stats = json.loads(ctypes.cast(stats_ptr, ctypes.c_char_p).value) if stats_ptr.value else {}
+        pilot = ctypes.cast(pilot_ptr, ctypes.c_char_p).value.decode() if pilot_ptr.value else ""
     finally:
-        if stats_ptr.value:
-            lib.vernier_free_cstr(stats_ptr)
-        if pilot_ptr.value:
-            lib.vernier_free_cstr(pilot_ptr)
-
-    is_paired = bool(stats.get("is_paired", False))
-    if not pilot_txt:
-        return stats, ([[], []] if is_paired else [[]])
-    if is_paired:
-        s0: list[str] = []
-        s1: list[str] = []
-        for ln in pilot_txt.splitlines():
-            if "\t" in ln:
-                a, b = ln.split("\t", 1)
-                s0.append(a)
-                s1.append(b)
-        return stats, [s0, s1]
-    return stats, [pilot_txt.splitlines()]
+        for p in (stats_ptr, pilot_ptr):
+            if p.value:
+                lib.vernier_free_cstr(p)
+    if not stats.get("is_paired", False):
+        return stats, [pilot.splitlines()]
+    pairs = [line.split("\t", 1) for line in pilot.splitlines()]
+    return stats, [[p[0] for p in pairs], [p[1] for p in pairs]]
 
 
-def fit_linked_layout(reads: Sequence[str], mates: Sequence[str] = (), n_threads: int = 0) -> str:
-    """Layout of a barcode built from several linker-joined parts, learned from technical reads and their cDNA mates; "" when there is none."""
+def read_layout_native(reads: Sequence[Sequence[str]], cut: bool = False, n_threads: int = 0) -> dict:
+    """How the reads of a library name cell and molecule. `reads` holds one list for every read of a spot, spot by spot.
+    cut: the lists are stretches of long reads behind an adapter, so all begin at one place, and the last one is cDNA.
+
+    named       does anything name the cell? The rest describes:
+    segments    the reads that do, joined in this order, as [number, bases taken (0: all)]; `insert` is the transcript's read
+    name, index columns of the joined read that name the cell and the molecule (null: nothing counts molecules)
+    linked      a template, if linkers tell where the parts lie: `name` and `index` are then its columns
+    tags        most inserts are one short oligo each: antibody tags or guides
+    confidence  how far reads that share the rest of a name agree in each of its bases: 0 no more than chance, 1 always; -1 if too
+                few names come back to tell
+    cells       bits it takes to tell the cells apart; `saved`: bits a read that the name saves
+    pieces      share of the inserts that hold a piece of another read; `in_place`: of these, in the same columns; `free`: its bases
+    spots       how many the layout was read from; `insert_len`: median length of the transcript's read
+    """
     lib = get_lib()
-    ptr = lib.vernier_fit_linked("\n".join(reads).encode(), "\n".join(m or "N" for m in mates).encode(), int(n_threads))
+    ptr = lib.vernier_read_layout("\n".join("\t".join(spot) for spot in zip(*reads)).encode(), int(cut), int(n_threads))
     try:
-        return ctypes.cast(ptr, ctypes.c_char_p).value.decode() if ptr else ""
+        out = json.loads(ctypes.cast(ptr, ctypes.c_char_p).value)
     finally:
-        if ptr:
-            lib.vernier_free_cstr(ptr)
+        lib.vernier_free_cstr(ptr)
+    if "error" in out:
+        raise RuntimeError(out["error"])
+    return out
 
 
 def is_sra_path(path: str | Path) -> bool:
@@ -732,13 +732,3 @@ def call_cells_dm_gtest_native(
     return out
 
 
-def min_window_const_run_native(
-    paths: Sequence[str | Path],
-    sra_stream_idx: int = 0,
-    max_reads: int = 160000,
-    block_reads: int = 2000,
-) -> int:
-    """Fast native C++20 streaming 2,000-read windowed constant-run scan (FASTQ/.fastq.gz/.sra)."""
-    lib = get_lib()
-    p_nl = "\n".join(str(p) for p in paths).encode("utf-8")
-    return int(lib.vernier_min_window_const_run(p_nl, int(sra_stream_idx), int(max_reads), int(block_reads)))

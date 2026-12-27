@@ -1,4 +1,4 @@
-"""Black-box oracle tests for Rebuild C (v0.9.4): MDL Mixture Profile-HMM vernier_linked.hpp & bit-exact Direct==merge_shards."""
+"""Barcodes of several parts: twin-primer wells are merged over the whole library, directly and from shards, and kits of many designs are read."""
 from __future__ import annotations
 
 import random
@@ -8,8 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from vernier import Vernier
-from vernier._native_bridge import fit_linked_layout
-from vernier.chemistry import _parse_linked
+from vernier._native_bridge import read_layout_native
 
 L1 = "GTGGCCGATGTTTCGCATCGGCGTACGACT"
 L2 = "ATCCACGTGCTTGAGACTGTGG"
@@ -126,61 +125,6 @@ def test_oracle_direct_equals_merge_shards_parse_beyond_pilot(tmp_path: Path):
     ad_mrg = ad_mrg[ad_dir_spec.obs_names, ad_dir_spec.var_names]
     max_d = float(np.abs((ad_dir_spec.X - ad_mrg.X).toarray()).max())
     assert max_d == 0.0, f"Direct != merge_shards max_dX={max_d}"
-
-
-def test_oracle_transition_rates_no_nan_inf_under_extreme_indels(tmp_path: Path):
-    """LinkedLayout::set_rates / fit / dump / parse must never produce NaN/Inf under extreme absent columns or indels."""
-    repo_root = Path(__file__).resolve().parent.parent
-    cpp_src = """
-#include <cmath>
-#include <iostream>
-#include <random>
-#include <string>
-#include <vector>
-#include "src/vernier/_native/vernier_linked.hpp"
-using namespace vernier;
-int main() {
-    LinkedLayout lk;
-    lk.T = 80; lk.J = 10;
-    std::vector<double> abs_hi(80, 0.0);
-    for (int j = 20; j < 65; ++j) abs_hi[j] = 0.95;
-    lk.set_rates(0.45, 0.45, 0.45, abs_hi);
-    if (!std::isfinite(lk.ins) || !std::isfinite(lk.del) || !std::isfinite(lk.brk) || !std::isfinite(lk.stay)) {
-        std::cerr << "FAIL non-finite scalar rate" << std::endl; return 1;
-    }
-    for (int j = 0; j < lk.T; ++j) {
-        if (!std::isfinite(lk.lose[j]) || !std::isfinite(lk.keep[j])) {
-            std::cerr << "FAIL non-finite lose/keep at " << j << std::endl; return 2;
-        }
-    }
-    std::mt19937 rng(94002);
-    auto rs = [&](int n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[rng() & 3]; return s; };
-    std::string l1 = "GTGGCCGATGTTTCGCATCGGCGTACGACT", l2 = "ATCCACGTGCTTGAGACTGTGG";
-    std::vector<std::string> w1(32), w2(32), w3(32);
-    for (int i = 0; i < 32; ++i) { w1[i] = rs(8); w2[i] = rs(8); w3[i] = rs(8); }
-    std::vector<std::string> reads;
-    for (int i = 0; i < 4000; ++i) {
-        int c = i % 80;
-        std::string s = rs(10) + w1[c % 32] + l1 + w2[(c * 3) % 32] + l2 + w3[(c * 7) % 32];
-        if (i % 2 == 0) s.erase(25, 4);
-        reads.push_back(s);
-    }
-    LinkedLayout fit_lk;
-    if (!fit_lk.fit(reads, 2)) { std::cerr << "FAIL fit on 50% absent-filler reads" << std::endl; return 3; }
-    std::string dumped = fit_lk.dump();
-    LinkedLayout rt;
-    if (!rt.parse(dumped)) { std::cerr << "FAIL parse(dump())" << std::endl; return 4; }
-    if (rt.parts.size() != 3) { std::cerr << "FAIL parts=" << rt.parts.size() << std::endl; return 5; }
-    return 0;
-}
-"""
-    cpp_p = tmp_path / "chk_rates.cpp"
-    bin_p = tmp_path / "chk_rates"
-    cpp_p.write_text(cpp_src)
-    r_c = subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", f"-I{repo_root}", str(cpp_p), "-o", str(bin_p)], capture_output=True, text=True)
-    assert r_c.returncode == 0, f"Compile failed (v1 lacks set_rates/lose/keep):\n{r_c.stderr[:800]}"
-    r_run = subprocess.run([str(bin_p)], capture_output=True, text=True)
-    assert r_run.returncode == 0, f"Native rate/absent test failed: {r_run.stderr}"
 
 
 def test_oracle_14_splitpool_kits_and_4_partner_nulls(tmp_path: Path):
@@ -308,10 +252,9 @@ def test_oracle_14_splitpool_kits_and_4_partner_nulls(tmp_path: Path):
     failed_kits = []
     for name, fn in kits:
         tech, bio, exp_parts = fn()
-        raw = fit_linked_layout(tech, bio)
-        spans, _ = _parse_linked(raw) if raw and raw != "?" else ([], None)
-        if len(spans) != exp_parts:
-            failed_kits.append((name, exp_parts, len(spans), raw[:80]))
+        o = read_layout_native([tech, bio])
+        if len(o["name"]) != exp_parts:
+            failed_kits.append((name, exp_parts, o["name"], o["bases"][:120]))
     assert not failed_kits, f"Failed split-pool kits: {failed_kits}"
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -360,44 +303,3 @@ int main() {
     assert r_c.returncode == 0, f"Compile failed (v1 lacks merge_partners_from_counts):\n{r_c.stderr[:800]}"
     r_run = subprocess.run([str(bin_p)], capture_output=True, text=True)
     assert r_run.returncode == 0, f"Partner null failed: {r_run.stderr}"
-
-
-def test_oracle_mdl_single_vs_mixture_and_v080_compat(tmp_path: Path):
-    """Clean single-template kit keeps K=1 (no spurious MDL split), while two-version linker kit selects K>=2 cleanly."""
-    repo_root = Path(__file__).resolve().parent.parent
-    cpp_src = """
-#include <iostream>
-#include <random>
-#include <string>
-#include <vector>
-#include "src/vernier/_native/vernier_linked.hpp"
-using namespace vernier;
-int main() {
-    std::mt19937 rng(94004);
-    auto rs = [&](int n) { std::string s(n, 'A'); for (char& c : s) c = "ACGT"[rng() & 3]; return s; };
-    std::string l1 = "GTGGCCGATGTTTCGCATCGGCGTACGACT", l2 = "ATCCACGTGCTTGAGACTGTGG";
-    std::string l1b = "TGCAATGCTAGCTAGTCGATCGTAGCTACG", l2b = "CGTTAGCATGCTAGCTGATCGA";
-    std::vector<std::string> w1(32), w2(32), w3(32);
-    for (int i = 0; i < 32; ++i) { w1[i] = rs(8); w2[i] = rs(8); w3[i] = rs(8); }
-    std::vector<std::string> single, mixed;
-    for (int i = 0; i < 5000; ++i) {
-        int c = i % 100;
-        single.push_back(rs(10) + w1[c % 32] + l1 + w2[(c * 3) % 32] + l2 + w3[(c * 7) % 32]);
-        if (i % 2 == 0) mixed.push_back(single.back());
-        else mixed.push_back(rs(10) + w1[c % 32] + l1b + w2[(c * 3) % 32] + l2b + w3[(c * 7) % 32]);
-    }
-    LinkedLayout a, b;
-    if (!a.fit(single, 2)) { std::cerr << "FAIL single" << std::endl; return 1; }
-    if (a.versions.size() != 1) { std::cerr << "FAIL spurious MDL split: K=" << a.versions.size() << std::endl; return 2; }
-    if (!b.fit(mixed, 2)) { std::cerr << "FAIL mixed" << std::endl; return 3; }
-    if (b.versions.size() < 2 || b.parts.size() != 3) { std::cerr << "FAIL mixed K=" << b.versions.size() << " P=" << b.parts.size() << std::endl; return 4; }
-    return 0;
-}
-"""
-    cpp_p = tmp_path / "chk_mdl.cpp"
-    bin_p = tmp_path / "chk_mdl"
-    cpp_p.write_text(cpp_src)
-    r_c = subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", f"-I{repo_root}", str(cpp_p), "-o", str(bin_p)], capture_output=True, text=True)
-    assert r_c.returncode == 0, f"Compile failed (v1 lacks versions):\n{r_c.stderr[:800]}"
-    r_run = subprocess.run([str(bin_p)], capture_output=True, text=True)
-    assert r_run.returncode == 0, f"MDL test failed: {r_run.stderr}"

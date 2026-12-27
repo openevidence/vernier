@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vernier import ChemistrySpec, Vernier, infer_chemistry, quantify_molecules
+from vernier import ChemistrySpec, UnresolvedChemistryError, Vernier, infer_chemistry, quantify_molecules
 from vernier.quantify import _deconvolve_barcodes_whitelist_free
 
 RC = str.maketrans("ACGTNacgtn", "TGCANtgcan")
@@ -438,17 +438,14 @@ def test_unbarcoded_ont_tso_and_corrupt_umi_rejection(tmp_path):
         p1.write_text("".join(l1)); p2.write_text("".join(l2))
         return p1, p2
 
-    p1_n10, p2_n10 = _make_pair("n10", lambda i, cb, u: cb + "N" * 10, lambda i, s: "I" * len(s))
-    sp_n10 = v.detect_chemistry([p1_n10, p2_n10]); ad_n10 = v.map_and_quantify([p1_n10, p2_n10])
-    assert sp_n10.cb_len == 16 and sp_n10.umi_len == 10 and ad_n10.X.sum() == 0
-
-    p1_n5, p2_n5 = _make_pair("n5", lambda i, cb, u: cb + "N" * 5, lambda i, s: "I" * len(s))
-    sp_n5 = v.detect_chemistry([p1_n5, p2_n5]); ad_n5 = v.map_and_quantify([p1_n5, p2_n5])
-    assert sp_n5.cb_len == 16 and sp_n5.umi_len == 5 and ad_n5.X.sum() == 0
-
-    p1_n20, p2_n20 = _make_pair("n20", lambda i, cb, u: cb + "N" * 20, lambda i, s: "I" * len(s))
-    sp_n20 = v.detect_chemistry([p1_n20, p2_n20]); ad_n20 = v.map_and_quantify([p1_n20, p2_n20])
-    assert sp_n20.cb_len == 16 and sp_n20.umi_len == 20 and ad_n20.X.sum() == 0
+    # An index that was never read counts nothing: the library is refused instead of written as an empty matrix.
+    for k in (5, 10, 20):
+        p1_n, p2_n = _make_pair(f"n{k}", lambda i, cb, u: cb + "N" * k, lambda i, s: "I" * len(s))
+        sp_n = v.detect_chemistry([p1_n, p2_n])
+        assert sp_n.cb_spans == [(0, 16)] and sp_n.umi_len == 0, sp_n
+        with pytest.raises(UnresolvedChemistryError) as exc_n:
+            v.map_and_quantify([p1_n, p2_n])
+        assert exc_n.value.exit_code == 3
 
     # File-wide 100% dead interior UMI cycle 4: masked before umi_is_valid so live 9-bp UMI molecules recover,
     # while sporadic single-cycle 'N' on a live UMI cycle (c4_sporadic) remains strictly rejected.
@@ -829,18 +826,21 @@ def test_v030_edge_tile_n_burst_and_untrimmed_151x151_symmetric_detection(tmp_pa
         s2 = "".join("N" if rng.random() < 0.45 else tx[off + (j % 105)] for j in range(151))
         r1_a.append(f"@a{i}\n{s1}\n+\n{'I'*len(s1)}\n")
         r2_a.append(f"@a{i}\n{s2}\n+\n{'$'*len(s2)}\n")
-        r1_pure.append(f"@p{i}\n{tx[off : off + 105] + tail[:46]}\n+\n{'I'*151}\n")
+        at = rng.randrange(0, len(tx) - 151)
+        r1_pure.append(f"@p{i}\n{tx[at : at + 151]}\n+\n{'I'*151}\n")
     p1a, p2a = tmp_path / "edge_all_1.fq", tmp_path / "edge_all_2.fq"
     p1a.write_text("".join(r1_a)); p2a.write_text("".join(r2_a))
     sp_a = v.detect_chemistry([p1a, p2a])
     assert sp_a.cb_stream == 0 and sp_a.cdna_stream == 1
     assert sp_a.cb_spans == [(0, 16)] and sp_a.umi_span == (16, 26)
 
-    # Negative control: pure unbarcoded cDNA + dead R2 must raise ValueError (never invent a false barcode!)
+    # Negative control: no barcode is invented in pure cDNA beside a dead R2
     p1_pure = tmp_path / "pure_cdna_1.fq"
     p1_pure.write_text("".join(r1_pure))
-    with pytest.raises(ValueError, match="cb_len=0"):
-        v.detect_chemistry([p1_pure, p2a])
+    sp_pure = v.detect_chemistry([p1_pure, p2a])
+    assert sp_pure.mode == "paired_no_cb" and sp_pure.cb_len == 0, sp_pure
+    with pytest.raises(UnresolvedChemistryError, match="cb_len=0"):
+        v.map_and_quantify([p1_pure, p2a])
 
     # Case B: 1,500 leading edge-tile N-burst pairs followed by 2,000 clean pairs -> skips dead tile cleanly!
     r1_b, r2_b = list(r1_a[:1500]), list(r2_a[:1500])
@@ -1206,12 +1206,13 @@ def test_v042_dead_cycle1_n_and_5p_v1_fragmented_r2_chemistry(tmp_path):
     assert sp_a.mode == "standard_droplet" and sp_a.cb_spans == [(0, 16)] and sp_a.umi_span == (16, 26), f"Dropped pos 0: {sp_a.to_dict()}"
 
     cbs200 = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(200)]
+    transcripts = ["".join("ACGT"[rng.randrange(4)] for _ in range(500)) for _ in range(60)]
     r1_b, r2_b = [], []
     for i in range(3200):
         cb = cbs200[i % 200]
         umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
         tail2 = "TT" if rng.random() < 0.68 else "".join("ACGT"[rng.randrange(4)] for _ in range(2))
-        tx = g1_tx if i % 2 == 0 else g2_tx
+        tx = rng.choice(transcripts)
         n_dup = 2 if (i % 3 == 0) else 1
         for dup in range(n_dup):
             off = rng.randrange(0, len(tx) - 90)

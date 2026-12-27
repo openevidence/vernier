@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import gzip
 import json
 import os
 import random
@@ -246,6 +247,7 @@ uint32_t VCursorCellDataDirect(const void* cc, int64_t row, uint32_t col, uint32
         case 3: *eb = 8; *base = s.ty.data(); *len = uint32_t(s.ty.size()); break;
         default: *eb = 8; *base = s.qual.data(); *len = uint32_t(s.qual.size()); break;
     }
+    if (*len == 0) *base = nullptr;
     return 0;
 }
 }
@@ -409,3 +411,47 @@ def test_sra_small_archive_40k_optical_dups_not_joined(tmp_path):
     res = json.loads(subprocess.check_output([sys.executable, "-c", sub, str(sra)], env=env, text=True))
     assert res["sel"] == [False, True, True], f"Optical dups in 30k archive falsely joined I1: {res}"
     assert res["cb"] == [[0, 16]] and res["umi"] == [16, 28], f"Wrong layout on 30k archive: {res}"
+
+
+def test_sra_passes_over_one_long_molecule(tmp_path):
+    """PacBio subreads: a spot holds one molecule read again and again, with adapters between. Its longest pass is the read. Some spots hold no bases."""
+    import vernier
+
+    r = random.Random(5)
+    seq = lambda n: "".join(r.choices("ACGT", k=n))
+    turned = lambda s: s[::-1].translate(str.maketrans("ACGT", "TGCA"))
+    cells, genes, hairpin = [seq(16) for _ in range(300)], [seq(900) for _ in range(40)], "ATCTCTCTCAACAACAACAACGGAGGAGGAGGAAAAGAGAGAGAT"
+    sra = tmp_path / "passes.sra"
+    with sra.open("w") as f:
+        f.write("NCBI.sra T=1,0,1,0,1,0,1,0,1\n")
+        for k in range(6000):
+            molecule = seq(20) + "CTACACGACGCTCTTCCGATCT" + r.choice(cells) + seq(12) + "T" * 30 + r.choice(genes)[: r.randrange(400, 900)]
+            passes = [molecule[r.randrange(200, 400) :]]                      # the first begins within the molecule
+            for n in range(r.randrange(1, 5)):
+                passes += [hairpin, molecule if n % 2 else turned(molecule)]
+            f.write("\t".join(passes if k % 50 else ["", ""]) + "\n")
+    env = {**os.environ, "VERNIER_VDB_LIB": str(_build_test_vdb_stub(tmp_path)), "PYTHONPATH": str(Path(vernier.__file__).resolve().parent.parent)}
+    out = json.loads(subprocess.run([sys.executable, "-m", "vernier.cli", "probe", str(sra), "--json"], capture_output=True, text=True, env=env).stdout)
+    layout = out["inferred_layout"]
+    assert (out["status"], layout["mode"], layout["cb_len"], layout["umi_len"]) == ("droplet_ok", "long_read_single", 16, 12), out
+    assert out["reads_inspected"] == 6000 and out["read_length_summary"]["R1"]["min"] == 0, out
+
+
+def test_a_pilot_of_very_long_reads_is_counted_in_bases(tmp_path):
+    """40,000 arrays of molecules would be a hundred times the bases of any other pilot. Of a file every second read is kept, of an archive fewer are read, from all over it."""
+    import vernier
+
+    number = lambda k: "".join("ACGT"[k >> 2 * j & 3] for j in range(8))
+    rest = "".join(random.Random(1).choices("ACGT", k=1000)) * 120
+    fastq, sra = tmp_path / "arrays.fastq.gz", tmp_path / "arrays.sra"
+    with gzip.open(fastq, "wt", compresslevel=1) as f:
+        f.writelines(f"@{k}\n{number(k)}{rest}\n+\n{'F' * (8 + len(rest))}\n" for k in range(1200))
+    with sra.open("w") as f:
+        f.write("NCBI.sra T=1\n")
+        f.writelines(f"{number(k)}{rest}\n" for k in range(1200))
+    code = "import sys, json; from vernier._native_bridge import probe_fastqs_native as p; print(json.dumps([[s[:8] for s in p([f])[1][0]] for f in sys.argv[1:]]))"
+    env = {**os.environ, "VERNIER_VDB_LIB": str(_build_test_vdb_stub(tmp_path)), "PYTHONPATH": str(Path(vernier.__file__).resolve().parent.parent)}
+    of_file, of_archive = json.loads(subprocess.check_output([sys.executable, "-c", code, str(fastq), str(sra)], text=True, env=env))
+    assert of_file == [number(k) for k in range(0, 1200, 2)]
+    at = [k for k in range(1200) if number(k) in set(of_archive)]
+    assert len(of_archive) == len(at) == 40_000 * 1600 // (8 + len(rest)) + 1 and max(b - a for a, b in zip([0] + at, at + [1200])) < 1200 / 64 + 2, at

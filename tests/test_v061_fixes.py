@@ -10,9 +10,8 @@ from vernier.chemistry import infer_chemistry
 
 
 def test_v061_prefix_and_85pct_tail_biased_rna_pass_while_adt_aborts(tmp_path: Path):
-    """Symmetric 4-block non-RNA guard passes prefix-biased RNA (75% identical R2 prefix via pilot escalation)
-    AND 85% tail-biased RNA (requires multi-block min across disjoint blocks; fails with n_blocks=1)
-    while rejecting true 100%-ADT fixed-handle libraries with exit code 3 in both probe() and map()."""
+    """RNA of which 75% or 85% of the reads are one and the same transcript is accepted, before or behind the other reads, while
+    antibody tags are refused with exit code 3 in both probe() and map()."""
     rng = random.Random(2026061)
     genome = "".join(rng.choices("ACGT", k=12000))
     fa = tmp_path / "g.fa"
@@ -53,8 +52,7 @@ def test_v061_prefix_and_85pct_tail_biased_rna_pass_while_adt_aborts(tmp_path: P
     ad_pre = v.map_and_quantify([p1_pre, p2_pre])
     assert ad_pre.n_obs >= 50
 
-    # 2. 85% tail-biased RNA (1,500 diverse RNA at head + 8,500 identical R2 at tail -> whole-pilot const_run=90,
-    #    so n_blocks=1 fails rc=3 while 4-block min sees block 0 const_run=0 and passes!)
+    # 2. 85% tail-biased RNA (1,500 diverse RNA at head + 8,500 identical R2 at tail)
     real_1500 = [
         (cbs[i % len(cbs)] + "".join(rng.choices("ACGT", k=12)), txs[rng.randrange(len(txs))][:90])
         for i in range(1500)
@@ -81,9 +79,9 @@ def test_v061_prefix_and_85pct_tail_biased_rna_pass_while_adt_aborts(tmp_path: P
     assert exc_info.value.exit_code == 3
 
 
-def test_v061_non_conserved_1bp_cb_gap_bridged_while_conserved_linker_kept(tmp_path: Path):
-    """A single noisy high-entropy interior cycle inside a 16-bp barcode must bridge cleanly to [(0, 16)]
-    (v0.6.0 split it into 15-bp combinatorial [(0, 8), (9, 16)]), while a conserved constant-base linker stays split."""
+def test_v061_noisy_and_constant_1bp_gaps_in_a_barcode_are_bridged(tmp_path: Path):
+    """A single noisy interior cycle inside a 16-bp barcode stays part of it, and so does one constant base between two blocks:
+    it is written with the name."""
     rng = random.Random(2026063)
     cbs = ["".join(rng.choices("ACGT", k=16)) for _ in range(150)]
     txs = ["".join(rng.choices("ACGT", k=90)) for _ in range(30)]
@@ -110,7 +108,7 @@ def test_v061_non_conserved_1bp_cb_gap_bridged_while_conserved_linker_kept(tmp_p
             f1.write(f"@r{i}\n{cb[:8] + 'A' + cb[8:] + umi}\n+\n{'I' * 29}\n")
             f2.write(f"@r{i}\n{r2}\n+\n{'I' * 90}\n")
     sp_b = infer_chemistry([p1b, p2b])
-    assert sp_b.mode == "combinatorial" and sp_b.cb_spans == [(0, 8), (9, 17)] and sp_b.cb_len == 16, sp_b
+    assert sp_b.mode == "standard_droplet" and sp_b.cb_spans == [(0, 17)] and sp_b.umi_span == (17, 29), sp_b
 
 
 def test_v061_multitier_pipseq_lobo_in_probe_and_infer(tmp_path: Path):

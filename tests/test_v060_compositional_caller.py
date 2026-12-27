@@ -171,7 +171,7 @@ def test_v060_smartseq3_derived_prefix_length_and_zero_kept_cliffs():
         s0.append(r1)
         s1.append(tx[o + 30 : o + 105])
     for n_pilot in (500, 2000, 8000):
-        sp = infer_chemistry_from_streams([s0[:n_pilot], s1[:n_pilot]], native_index=None, max_pilot_reads=n_pilot)
+        sp = infer_chemistry_from_streams([s0[:n_pilot], s1[:n_pilot]])
         assert sp.mode == "smartseq3_umi" and sp.anchor_seq.startswith(tag), (n_pilot, sp)
 
 

@@ -4,13 +4,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.9.7** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.9.9** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 *Explainer film (4:30, 1080p60) — recorded on v0.4.0 (prior to the 2.9–3.8× CPU speedup and unique 1-edit whitelist matching in v0.4.1–v0.4.2). Full 1080p60 master MP4 is attached to the [v0.4.2 release](https://github.com/openevidence/vernier/releases/tag/v0.4.2).*
 
-## Known limitations (0.8.0)
+## Known limitations
 
 - **Compositional calling vs. depth filtering:** Without a depth knee, 0.6.0 drops 174 of 1,228 real small lymphocytes on 2M PBMC (1,054 kept + 1 new = 1,055; cosine 0.966 to soup) and reduces thinned-PBMC recall (787/476/326/8 at 60/40/20/5%; 10% varies 9–228 across draws, 91 on our seed). All barcodes stay in the unfiltered matrix with `p_cell` (`alpha / (alpha + q)`) and UMIs.
 - **Pre-filtered matrices and single-line plates:** On pre-filtered PBMC cells alone, 0.6.0 calls 781 of 1,228; on a homogeneous one-cell-line 384-well plate with zero empties (identical to constant-density Poisson), it calls 0 of 384. Use the unfiltered matrix directly on pre-filtered or single-line plates.
@@ -30,6 +30,55 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 83.6 s (16 threads) into 3.34 GB (SI) (3,181.0 MiB) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.9.9
+
+VERNIER v0.9.9 replaces legacy protocol-specific layout heuristics with a single unified short-read and long-read blind layout solver, adds zero-tuning prokaryotic and archaeal GTF support across all three domains of life, guarantees deterministic twin-primer barcode canonicalization, and reduces net `src/` code by 389 lines relative to v0.9.7 (+3,442 / -3,831) while keeping exact 0.0 count and cell-probability parity on Open-7.
+
+### Unified Layout, Controls, Prokaryotic GTFs, and Open-7 Parity
+
+*(Layout panel baselines reflect the 1,758-library v0.9.4 layout benchmark; `chemistry.py` differed by 16 lines between v0.9.1 and v0.9.7. On the 35 previously misread 10x runs, v0.9.4 achieved 28/35 exact CB and 27/35 exact CB+UMI due to a 1-bp UMI shift on `ERR13381406`; v0.9.9 achieves 34/35 on both.)*
+
+| Benchmark | Previous | v0.9.9 |
+|---|---:|---:|
+| Published kits read exactly (of 299) | 255 | 284 |
+| Published kits within 1 bp (of 299) | 264 | 290 |
+| Previously misread 10x runs fixed (of 35, exact CB) | 28 | 34 |
+| Plate libraries miscalled as droplets (of 150) | 21 | 1 |
+| Blind long-read 10x scRNA recalled (pre-reg, of 8) | 4 | 7 |
+| Blind long-read 10x recalled incl. 2 Visium (of 10) | 4 | 9 |
+| Blind long-read non-10x false positives (of 303) | 2 | 0 |
+| No-cell control runs accepted by probe (of 240) | 55 | 0 |
+| Synthetic inline scATAC false positives (of 216) | 6 | 0 |
+| Real 10x scATAC false positives (of 21) | 0 | 0 |
+| Short-read probe median time (160 libraries, s) | 7.57 | 2.38 |
+| Short-read probe worst-case time (160 libraries, s) | 1136.7 | 28.1 |
+| Short-read probe max RSS (160 libraries, MB) | 2379.0 | 1140.0 |
+| Long-read probe max RSS (20 libraries, MB) | 1237.0 | 367.0 |
+| Open-7 blind layout recovery (of 7) | 7 | 7 |
+| Open-7 total probe time (s) | 24.63 | 13.72 |
+| Open-7 total mapping wall time (16t, s) | 510.3 | 492.8 |
+| Open-7 max peak RSS (16t, MB) | 2044.2 | 2040.9 |
+| Open-7 mean barcode Jaccard | 0.608085 | 0.608085 |
+| Real cb-10xv2-5cl 5-seed cell-call flip share | 0.00009278 | 0.00009278 |
+| Parse WT v2 (SRR31111778) refit vs layout-from Jaccard | 0.680497 | 1.0 |
+| NCBI RefSeq E. coli K-12 genes indexed | 215 | 4651 |
+| NCBI RefSeq E. coli K-12 UMIs quantified (of 2,000) | 35.0 | 1869.0 |
+
+### Matched 16-Thread Comparison Against STARsolo 2.7.11b (GENCODE v46 / vM36 Primary Assemblies)
+
+Measured directly on VERNIER v0.9.9 and STARsolo 2.7.11b on the same 16-core Linux machine with local FASTQ files and matched GENCODE human GRCh38 (v46) and mouse GRCm39 (vM36) primary assemblies, blind zero-config VERNIER v0.9.9 completes all five mammalian libraries in 450.3 s total versus 677.7 s for STARsolo 2.7.11b (1.5x faster) using 2062.5 MB maximum peak RSS versus 31612.4 MB (15.3x less memory), while STARsolo is supplied the true chemistry layout and barcode whitelist.
+
+| Dataset (16 threads, same VM) | STARsolo wall (s) | VERNIER v0.9.9 wall (s) | Speedup | STARsolo RSS (MB) | VERNIER v0.9.9 RSS (MB) | Per-cell Pearson r |
+|---|---:|---:|---:|---:|---:|---:|
+| cb-10xv2-5cl | 139.58 | 96.59 | 1.45x | 31612.4 | 1849.3 | 0.9981 |
+| tenx-5p-v2-pbmc | 134.81 | 75.04 | 1.8x | 31542.9 | 2062.5 | 0.9804 |
+| cb-dropseq-mix | 110.14 | 76.4 | 1.44x | 31466.1 | 1911.3 | 0.9935 |
+| soneson-pancreas-e145 | 143.01 | 104.82 | 1.36x | 28152.1 | 1788.8 | 0.9983 |
+| soneson-pancreas-e155 | 150.15 | 97.44 | 1.54x | 28158.5 | 1728.1 | 0.9985 |
+| Total / Max | 677.7 | 450.3 | 1.5x | 31612.4 | 2062.5 | 0.9938 |
+
+Twelve audited open sensitive internal constants in the layout solver are disclosed openly in the Fixed internal constants table below, with zero user tuning knobs and zero false positives across all five mandatory null classes.
 
 ## What's new in v0.9.7
 
@@ -421,7 +470,7 @@ Historical v0.4.2–v0.5.1 numbers below are in [`benchmarks/numbers.json`](benc
 - **Meniscus handoff (v0.4.2 baseline, Figure 3):** all 1,230 called cells plus 91,505 ambient droplets went straight into Meniscus (1.23 s), resolving T, NK, B, plasma, monocyte, dendritic, and platelet populations.
 - **Determinism:** bit-exact across 5 vs 12 threads, in-memory vs 32-shard disk spill, and read-order shuffles on 400,000 real PBMC pairs.
 
-<details><summary>Fixed internal constants (v0.9.1 complete inventory)</summary>
+<details><summary>Fixed internal constants (v0.9.9 complete inventory)</summary>
 
 VERNIER exposes zero dataset-specific tuning knobs. Substitution scores, base composition, splice PWMs, intron-length densities, transcript position profiles, per-gene allele frequencies, base-quality calibration, strandness, and the shuffle-null location are calibrated from the GTF and the reads. Principal fixed constants in `src/`:
 
@@ -430,7 +479,7 @@ VERNIER exposes zero dataset-specific tuning knobs. Substitution scores, base co
 | Index layout & streaming projection (`vernier_core.hpp`, `vernier_projection.hpp`, `vernier_replay.hpp`) | k = clamp(⌈log₄ G⌉, 12, 20), s = ⌈k/2⌉, t = ⌊(k − s)/2⌋; `B_CACHE` 16; suffix-sorted high-copy repeat postings above 256 (writes VER6; loads VER5 seamlessly with zero-sidecar reconstruction; query retains up to 256 equally good hits; junction cap 32, L2 cap 48); L2 pair span 8–48 bp (heavy range 17–256); junction syncmers with ≥ 3 distinct bases; 64 kb gene bins; 16 build shards; base-composition clamp [0.02, 0.48]; `ReadSchedule` batch-disjoint `defer_gap = 2 * BATCH` and `< 20 bp` tag-0 exclusion; 64-byte `ReadCache` line | Derived from genome length G and 64-byte cache line; streaming projection cuts peak RSS ~38% without index rebuild |
 | Chaining, splicing, and transcript alignment (`vernier_core.hpp`, `vernier_transcript.hpp`) | Chaining penalties (0.12, 0.65, 0.04, 2.0, 0.06, 2.5, 0.8); abs(dd) ≤ 35; `gap_q > 4000`; `max_intron = max(500 kb, 3*p99)`; lookback 128; `ch_window = 0.20 * max_ch_sc`; `max_try` 24; `unused_self < 0.5`; known annotated splice junctions carry zero penalty; de novo splice score `log2_rho_novel (-2.0) + 0.5*PWM + (intron_logp[lb] - lb) - log2(n_shifts)` (17 overhang / 13 microexon shifts; PWM prefilter 14.0; symmetric de-novo cap <= 4 chains); `cleavage_window = 24` bp; transcript-aware aligner with separate 3' poly(A) tail scoring; junction-anchor budget `max(256, 4L)`; L2 budget 128; weight floor 2⁻³⁰; soft-clip 0.35/bp; `mm_window = 0.8 * (match - mismatch)`; band 14–160; 4096 bp DP chunks; X-drop 25; 8-mer bridge (180/70 kb, scores 22/14); overhang ≤ 45 bp; homopolymer 0.75; 80 kb scan (anchored exon ≥ k + 2 or ≥ 3 blocks); microexons 6–26 bp; gene overlap `in_ov <= 10`, `ex_ov >= 15`, ±3 bp | One alignment equation across short and long reads; `cleavage_window = 24` and `mm_window` tracked as audited constants |
 | Source filtering, strand & null calibration (`vernier_source.hpp`, `vernier_capi.cpp`) | `ORDINARY = 0.001` baseline divergence scale (`vernier_source.hpp`, kept open as monotonic sensitivity prior); per-cell `cell_private_loci` leave-top-2 single-gene test (`u1 >= 2`, `n_own_genes >= 4`, `rest_own >= 8`, smooth posterior weight `w = (1 - r)/(1 - r + 4r)` excluding `UINT32_MAX` multi-gene sentinel); order- and strand-invariant min-hash pilot of 1,000 reads (unified across paired, single-end FASTQ, and `.sra`, 250 shuffles); protocol-agnostic gene-level exon-vs-intron strand calibration (`n_exon_genes > 0`, two-sided `|z| >= 3.2905` at α = 10⁻³, `|share_exon - (0.5 or share_intron)| > 0.25`); single α = 10⁻³ (9.966 bits); Karlin–Altschul bound `log2(G * L)`; MDL mixture `Q_mix = (1/5)(Q_0 + Q_KT1 + Q_KT2 + Q_KT3 + Q_per)` (periods 1..12, KT α = 0.5) | Replaces the v0.8.0 0.80 read-vote strand threshold with gene-level exon-vs-intron calibration; `ORDINARY = 0.001` tracked openly |
-| Chemistry detection, SRA joining & split-pool (`chemistry.py`, `vernier_sra.hpp`, `vernier_linked.hpp`) | Position-level excess agreement detector (`z = 2*sqrt(log L)`, `longest = 36`, `fewest = 2`, `edge = 0.5`, `halfway = 0.5`, `copies = 0.8125`, `per_cell = 6`, `linked_half = 0.5`, `top8 = 8`, `near = 4`, `piece = 6`, `few_pairs = 20`, `pairs = 4000`, `maps = 0.40`, `umi = 4`); sequence-agnostic `_behind_constant_linker` (`width = 12`, `H < 0.80`; no hardcoded transposon sequence; replaces v0.8.0 scATAC `0.005/3.29` constants); symmetric two-pass mate evaluation (`>= 45 bp` or equal-length); entropy 1.2/1.35, coverage 0.92, agreement 0.35–0.60, `n_const_gaps >= 2`; adaptive pilot 10k → 64k → 160k (< 120 pairs); SRA split-plate diversity (`values >= 32`, `agree_mol >= 0.75` over `>= 10` far-tile pairs or `agree_tech * values >= 2.0` over `>= 20` pairs); long-read cassette yield ≥ 0.35, IQR ≤ 6 bp; UMI mean Phred error < 0.35, UMI span 4–24 bp, ≥ 4 live interior UMI cycles; oligo-dT `min_run = 12`; linked split-pool aligner (`PILOT = 40,000`, `OLIGO_DT = 12`, `Z = 3.0`, shift band `J <= 60`, `piece < 4`) with whole-file `MinHashPilot` refit | Swept across 28 G11/stratified SRA runs, 21 real scATAC libraries (126 windows), 32 inline scATAC controls, and 8 real NCBI inDrops v3 libraries |
+| Unified short- & long-read layout (`vernier_layout.hpp`, `vernier_pilot.hpp`, `chemistry.py`, `vernier_linked.hpp`) | `PILOT = 40000`, `MOLECULE = 1600`, `WIDTH = 160`, `ERROR = 0.01`, `LIST = 0.25`; 12 audited open sensitive constants (`HALF = 0.625`, `NEARLY = 0.9`, `KNOWN = 0.8`, `NEAR = 8`, `SEED = 16`, `LOW = 10`, `L1466_edge_half = 0.5`, `L1860_agree_thresh = 0.5`, `L1875_cover_end = 0.25`, `L1983_told_sure = 0.5`, `PILOT_TAG = 30`, `CHEM_TECH_WIN = 70`) |
 | Quantification & cell caller (`vernier_quant.hpp`) | 32 spill shards (`VERNIER_SPILL_RECORDS` = 4M, shard format v2); exact big-integer `WeightProduct` multi-gene UMI weighting; `m_space >= 1000`; `n_genes >= 100`; barcode parent ≥ 10 reads, 20× prior, LBF (−4, −15, 1.5, 500); library-wide spliced/unspliced `gene_forms` retrocopy prior (applied across paired, long-read, Smart-seq3, and `merge_shards`) + transcript position profile in per-cell EM (tol 1e-3, max 200 iters); cavity inversion (256-point geometric λ table from ≤ 0.5 / M_eff, golden-section 40 iters, `MAX_C` 128, `C_max` ≤ 512); compositional cell caller (Kiefer-Wolfowitz NPMLE 2-sample G-test `n_mc = 2048` + 31-split 5-fold cross-fitted saddlepoint LRT, BH FDR 0.01, `u_med 0.5`, `hi_start 0.95`, `it < 2`, `pseudo 1.0`, shrinkage `t2/(t2+1)` / `0.5`, depth-matched split-conformal guard `n_ref * alpha >= 1`) | Exact v0.8.0 compositional cell caller preserved unchanged; exact UMI weighting eliminates 100% of permutation drift |
 
 </details>
@@ -452,7 +501,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.8.0},
+  version = {0.9.9},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

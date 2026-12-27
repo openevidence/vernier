@@ -23,6 +23,8 @@ def _parse_cli_fastqs(fastqs: list[str], r1: list[str] | None = None, r2: list[s
     return list(fastqs)
 
 
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="vernier", description="VERNIER: Universal zero-tuning-knob single-cell read mapper & quantifier")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -34,7 +36,7 @@ def main(argv=None) -> int:
     p_idx.add_argument("-t", "--threads", type=int, default=0)
 
     p_det = sub.add_parser("detect-chemistry", help="Auto-detect chemistry & barcode/UMI geometry from raw FASTQs")
-    p_det.add_argument("--index", default=None)
+    p_det.add_argument("--index", default=None, help="Accepted for compatibility: the layout is read without an index")
     p_det.add_argument("--export-seqspec", default=None, help="Write detected chemistry to a seqspec YAML file")
     p_det.add_argument("fastqs", nargs="+")
 
@@ -101,11 +103,9 @@ def main(argv=None) -> int:
         return int(res["exit_code"])
     elif args.cmd == "detect-chemistry":
         from .chemistry import UnresolvedChemistryError, infer_chemistry
-        from .pipeline import Vernier
         from .seqspec_io import export_seqspec
-        v_inst = Vernier.load_index(args.index) if args.index else None
         try:
-            spec = v_inst.detect_chemistry(args.fastqs[0] if len(args.fastqs) == 1 else args.fastqs) if v_inst is not None else infer_chemistry(args.fastqs, native_index=None)
+            spec = infer_chemistry(args.fastqs)
         except UnresolvedChemistryError as exc:
             print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
             return int(exc.exit_code)
@@ -133,10 +133,15 @@ def main(argv=None) -> int:
                 raise SystemExit("error: --spot-range END must be strictly greater than START")
             spot_rng = (s0, s1)
         fq_arg = _parse_cli_fastqs(args.fastqs, args.r1, args.r2)
-        v = Vernier.load_index(args.index, n_threads=args.threads)
         try:
+            import gc
+            chem = Vernier.resolve_chemistry(
+                fq_arg, seqspec=args.seqspec, layout_from=args.layout_from, allow_unbarcoded=bool(args.allow_unbarcoded),
+            )
+            gc.collect()
+            v = Vernier.load_index(args.index, n_threads=args.threads)
             res = v.map_and_quantify(
-                fq_arg, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
+                fq_arg, chemistry=chem, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
                 seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
                 spot_range=spot_rng, emit_shards=args.emit_shards, layout_from=args.layout_from,
                 allow_unbarcoded=bool(args.allow_unbarcoded),

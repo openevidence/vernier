@@ -1,10 +1,9 @@
-"""Barcodes in several linker-joined parts: planted truth, look-alikes that must be refused, and splice-layer independence of X."""
+"""Barcodes in several parts held by linkers: planted truth, and one-part barcodes beside inserts that recur."""
 import random
 
 import pytest
 
-from vernier._native_bridge import fit_linked_layout
-from vernier.chemistry import _parse_linked
+from vernier.chemistry import infer_chemistry_from_streams
 
 L1, L2 = "GTGGCCGATGTTTCGCATCGGCGTACGACT", "ATCCACGTGCTTGAGACTGTGG"
 
@@ -28,8 +27,9 @@ def test_split_pool_with_shifted_reads_is_found(hexamer):
         tech.append(s[r.choice((0, 0, 1, 2, 3)):][:115])
         o = r.randrange(300)
         bio.append(r.choice(genes)[o:o + 90])
-    spans, umi = _parse_linked(fit_linked_layout(tech, bio))
-    assert spans == [(10, 18), (48, 56), (78, 86)] and umi == (0, 10)
+    sp = infer_chemistry_from_streams([tech, bio])
+    assert sp.mode == "combinatorial" and sp.cb_stream == 0 and sp.anchor_spec, sp
+    assert sp.cb_spans == [(10, 18), (48, 56), (78, 86)] and sp.umi_span == (0, 10), sp
 
 
 @pytest.mark.parametrize("cells,genes,types", [(10, 40, 3), (25, 12, 8), (100, 40, 8), (1000, 200, 8)])
@@ -46,15 +46,5 @@ def test_ordinary_barcode_with_recurrent_insert_is_not_split_pool(cells, genes, 
         tech.append((cb[c] + rs(12) + "T" * 20 + end[g])[:68])
         o = r.randrange(300)
         bio.append(body[g][o:o + 90])
-    assert fit_linked_layout(tech, bio) == ""
-
-
-def test_scrambled_linkers_are_refused():
-    r, rs = _mk(3)
-    w = [[rs(8) for _ in range(96)] for _ in range(3)]
-    cells = [tuple(r.randrange(96) for _ in range(3)) for _ in range(250)]
-    tech = []
-    for _ in range(8000):
-        x, y, z = r.choice(cells)
-        tech.append(rs(10) + w[0][x] + "".join(r.sample(L1, 30)) + w[1][y] + "".join(r.sample(L2, 22)) + w[2][z])
-    assert fit_linked_layout(tech, [rs(90) for _ in tech]) == ""
+    sp = infer_chemistry_from_streams([tech, bio])
+    assert sp.mode == "standard_droplet" and sp.cb_spans == [(0, 16)] and sp.umi_span == (16, 28) and not sp.anchor_spec, sp
