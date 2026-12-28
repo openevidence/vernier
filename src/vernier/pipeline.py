@@ -8,7 +8,21 @@ from typing import Sequence
 import json
 from ._native_bridge import NativeIndex, import_output_libraries_early, is_sra_path
 from .chemistry import LINKED_TAG, MIN_INSERT, ChemistrySpec, UnresolvedChemistryError, infer_chemistry
+from . import __version__
+from .provenance import build_provenance, hash_index_sources
 from .seqspec_io import export_seqspec, load_seqspec
+
+
+def _flatten_input_paths(fastq_paths) -> list[str | Path]:
+    if isinstance(fastq_paths, (str, Path)):
+        return [fastq_paths]
+    out: list[str | Path] = []
+    for item in fastq_paths:
+        if isinstance(item, (str, Path)):
+            out.append(item)
+        else:
+            out.extend(item)
+    return out
 
 
 class Vernier:
@@ -20,9 +34,10 @@ class Vernier:
     AnnData handoff into Meniscus.
     """
 
-    def __init__(self, index: NativeIndex, n_threads: int = 0) -> None:
+    def __init__(self, index: NativeIndex, n_threads: int = 0, index_sha256: str = "") -> None:
         self.index = index
         self.n_threads = int(n_threads)
+        self.index_sha256 = index_sha256
 
     @classmethod
     def from_reference(
@@ -36,13 +51,16 @@ class Vernier:
         idx.build(fasta_path, gtf_path, n_threads=n_threads)
         if save_index_path is not None:
             idx.save(save_index_path)
-        return cls(idx, n_threads=n_threads)
+            idx_sha = hash_index_sources(index_path=save_index_path)
+        else:
+            idx_sha = hash_index_sources(fasta_path=fasta_path, gtf_path=gtf_path)
+        return cls(idx, n_threads=n_threads, index_sha256=idx_sha)
 
     @classmethod
     def load_index(cls, index_path: str | Path, n_threads: int = 0) -> "Vernier":
         idx = NativeIndex()
         idx.load(index_path)
-        return cls(idx, n_threads=n_threads)
+        return cls(idx, n_threads=n_threads, index_sha256=hash_index_sources(index_path=index_path))
 
     def stats(self) -> dict:
         return self.index.stats()
@@ -307,7 +325,9 @@ class Vernier:
                 compute_isoforms=compute_isoforms,
             )
 
-        adata.uns["vernier_chemistry"] = chem.to_dict()
+        chem_dict = chem.to_dict()
+        chem_dict["protocol_strand"] = p_strand
+        adata.uns["vernier_chemistry"] = chem_dict
         if map_stats.get("umi_qual_uniform"):
             import warnings
             warnings.warn(
@@ -317,6 +337,13 @@ class Vernier:
                 stacklevel=2,
             )
         adata.uns["vernier_mapping_stats"] = map_stats
+        adata.uns["vernier_provenance"] = build_provenance(
+            adata,
+            vernier_version=__version__,
+            index_sha256=self.index_sha256,
+            chem_dict=adata.uns.get("vernier_chemistry"),
+            input_paths=_flatten_input_paths(fastq_paths),
+        )
         return adata
 
     def merge_shards(
@@ -340,6 +367,14 @@ class Vernier:
         if isinstance(layout, dict) and layout:
             adata.uns["vernier_chemistry"] = layout
         adata.uns["vernier_mapping_stats"] = stats
+        adata.uns["vernier_provenance"] = build_provenance(
+            adata,
+            vernier_version=__version__,
+            index_sha256=self.index_sha256,
+            chem_dict=adata.uns.get("vernier_chemistry"),
+            input_paths=shard_paths,
+            sort_inputs=True,
+        )
         return adata
 
 

@@ -193,7 +193,24 @@ inline PilotLayout read_pilot(const std::vector<std::vector<std::string>>& spots
         }
     }
     LinkedLayout l;
-    if (l.fit(joined, f, nt)) {
+    bool ok_fit = l.fit(joined, f, nt);
+    bool has_internal_mix = false;
+    if (o.tech.size() == 1 && o.name.size() >= 2) {
+        const int lo = std::min(std::max(0, o.name.front().first), 4);
+        const int hi = std::min(int(o.bases.size()), o.name.back().second);
+        for (int j = lo; j < hi; ++j) if (o.bases[size_t(j)] == '|') { has_internal_mix = true; break; }
+    }
+    if (o.tech.size() == 1 && o.name.size() >= 2 && (has_internal_mix || !ok_fit || l.told < NEARLY)) {
+        LinkedLayout lm;
+        if (lm.fit_mixture(joined, nt) && lm.parts.size() >= 2 && lm.ub > lm.ua) {
+            l = std::move(lm);
+            ok_fit = true;
+            o.name.clear();
+            for (const auto& pt : l.parts) o.name.push_back({pt.a, pt.b});
+            o.index = {l.ua, l.ub};
+        }
+    }
+    if (ok_fit) {
         o.linked = l.dump();
         o.placed = l.told;
     } else if (r.moved()) {

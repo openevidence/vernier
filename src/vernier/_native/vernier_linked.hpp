@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "vernier_linked_mix.hpp"
 #ifndef VERNIER_HAS_X86_SIMD
 #if defined(__x86_64__) || defined(_M_X64)
 #define VERNIER_HAS_X86_SIMD 1
@@ -54,6 +55,37 @@ struct LinkedLayout {
     int ua = 0, ub = 0;
     std::vector<uint8_t> cls;                            // per column: 0 linker, 1 barcode, 2 UMI, 3 none of these
     std::string consensus;
+    bool is_v2 = false;
+    linked_v2::LinkedLayout v2;
+    void sync_from_v2() {
+        T = v2.T; J = v2.J; ua = v2.ua; ub = v2.ub; told = v2.n_fit > 0 ? double(v2.n_read) / double(v2.n_fit) : 1.0; consensus = v2.consensus;
+        parts.clear(); parts.reserve(v2.parts.size());
+        for (const auto& vp : v2.parts) {
+            Part p; p.a = vp.a; p.b = vp.b;
+            p.wells.reserve(vp.wells.size());
+            for (const auto& vw : vp.wells) p.wells.push_back({vw.seq, vw.count, vw.same_as});
+            for (int wi = 0; wi < int(p.wells.size()); ++wi) {
+                uint64_t wk = 0;
+                if (pack(p.wells[size_t(wi)].seq.data(), int(p.wells[size_t(wi)].seq.size()), wk)) p.exact.emplace(wk, wi);
+            }
+            parts.push_back(std::move(p));
+        }
+    }
+    void sync_partners_to_v2() {
+        for (size_t x = 0; x < parts.size() && x < v2.parts.size(); ++x)
+            for (size_t i = 0; i < parts[x].wells.size() && i < v2.parts[x].wells.size(); ++i)
+                v2.parts[x].wells[i].same_as = parts[x].wells[i].same_as;
+    }
+    bool fit_mixture(const std::vector<std::string>& reads, int nt) {
+        linked_v2::LinkedLayout cand;
+        if (!cand.fit(reads, nt)) return false;
+        if (cand.dump().rfind("V2 ", 0) != 0) return false;
+        v2 = std::move(cand);
+        is_v2 = true;
+        sync_from_v2();
+        told = !reads.empty() ? double(v2.n_read) / double(reads.size()) : 1.0;
+        return true;
+    }
 
     static uint8_t code(char c) {
         switch (c) { case 'A': case 'a': return 0; case 'C': case 'c': return 1; case 'G': case 'g': return 2;
@@ -68,9 +100,11 @@ struct LinkedLayout {
 
     // Best alignment of a read to the template. at[j] = read position of column j, or -1. Returns log2 odds against a
     // read with no template in it, already charged for the number of placements tried.
-    struct Work { std::vector<float> m, nx; std::vector<int8_t> tb, tv; std::vector<int> at; std::vector<uint8_t> pad, two; };
+    struct Work { std::vector<float> m, nx; std::vector<int8_t> tb, tv; std::vector<int> at; std::vector<uint8_t> pad, two; linked_v2::LinkedLayout::Work v2w; };
     static uint8_t both(const uint8_t* r, int i) { return uint8_t(5 * (i > 0 ? r[i - 1] : 4) + r[i]); }      // a base and the one before it
     double align(const uint8_t* bases, int n, Work& w) const {
+        if (is_v2) { double sc = v2.align(bases, n, w.v2w); w.at = w.v2w.at; return sc; }
+        if (T <= 0 || int(start.size()) < 2 * J + 1) { w.at.assign(size_t(std::max(0, T)), -1); return -1e9; }
         const int W = 2 * J + 1;
         w.at.assign(T, -1);
         w.two.resize(size_t(n)); for (int i = 0; i < n; ++i) w.two[size_t(i)] = both(bases, i);
@@ -256,11 +290,14 @@ struct LinkedLayout {
         std::vector<uint8_t> cls;                            // per column, as below
         std::vector<std::pair<int, int>> parts;
         int ua = 0, ub = 0;
+        bool is_v2 = false;
         std::map<int, double> shift;                         // reads by the number of bases that they lack in front
     };
     // The template and its rates by expectation-maximisation with hard assignments, then the wells of each part. A part that
     // draws on no list of wells stays open: its bases are taken as they are.
     bool fit(const std::vector<std::string>& reads, const Frame& f, int nt) {
+        if (f.is_v2) return fit_mixture(reads, nt);
+        is_v2 = false;
         (void)nt;
         const size_t n = reads.size();
         T = int(f.count.size()); ua = f.ua; ub = f.ub; cls.clear(); parts.clear();
@@ -352,6 +389,11 @@ struct LinkedLayout {
     }
     // The same frame, filled from other reads of the library as the template lays them.
     Frame frame(const std::vector<std::string>& reads) const {
+        if (is_v2) {
+            Frame f; f.is_v2 = true; f.ua = ua; f.ub = ub;
+            for (const Part& p : parts) f.parts.push_back({p.a, p.b});
+            return f;
+        }
         Frame f; f.cls = cls; f.ua = ua; f.ub = ub; f.count.assign(size_t(T), {});
         for (const Part& p : parts) f.parts.push_back({p.a, p.b});
         Work w; std::vector<uint8_t> q;
@@ -485,6 +527,8 @@ struct LinkedLayout {
     // Wells of one read, and where its UMI lies. A part that is near no well, or as near to two, keeps the read's own bases (-1).
     // False if the read does not follow the template.
     bool decode(const char* s, int n, Work& w, std::vector<uint8_t>& buf, int* well, int& u0, int& u1) const {
+        if (is_v2) return v2.decode(s, n, w.v2w, buf, well, u0, u1);
+        if (T <= 0) return false;
         // Every part of an in-phase read is exactly a well: nothing is left for an alignment to improve.
         {
             bool all = n >= T; uint64_t k;
@@ -571,6 +615,7 @@ struct LinkedLayout {
                 if (W < 2) continue;
                 auto name = [&](size_t y, int k) { const int g = parts[y].wells[size_t(k)].same_as; return g >= 0 ? g : k; };
                 std::map<std::vector<int>, std::map<int, double>> cells;
+                std::vector<double> full_cnt(W, 0.0);
                 double deepest = 1.0;
                 for (const auto& [wt, cnt] : tuple_counts) {
                     if (wt.size() != P || cnt < 1.0) continue;
@@ -580,8 +625,10 @@ struct LinkedLayout {
                     std::vector<int> k;
                     k.reserve(P - 1);
                     for (size_t y = 0; y < P; ++y) if (y != x) k.push_back(name(y, wt[y]));
-                    double& v = cells[k][name(x, wt[x])];
+                    const int wx = name(x, wt[x]);
+                    double& v = cells[k][wx];
                     v += cnt;
+                    full_cnt[size_t(wx)] += cnt;
                     deepest = std::max(deepest, v);
                 }
                 if (cells.empty()) continue;
@@ -589,12 +636,30 @@ struct LinkedLayout {
                 const double limit = std::log(0.01 / (0.5 * double(W) * double(W) * double(levels)));
                 std::vector<double> best_p(W, 0.0);
                 std::vector<int> best(W, -1);
+                const bool dense = (W <= 1024);
+                std::vector<double> both_d, bhatt_d;
+                if (dense) { both_d.resize(W * W, 0.0); bhatt_d.resize(W * W, 0.0); }
                 for (int lv = 0; lv < levels; ++lv) {
                     const double thr = double(size_t(1) << lv);
+                    // Fast O(N) pre-pass: skip saturated low-threshold levels where many distinct cells collide on k.
+                    double est_all = 0.0, est_pairs = 0.0;
+                    for (const auto& [k, v] : cells) {
+                        size_t m_here = 0;
+                        for (const auto& [i, c] : v) if (c >= thr) ++m_here;
+                        if (m_here > 0) {
+                            est_all += double(m_here);
+                            if (m_here > 1) est_pairs += 0.5 * double(m_here) * double(m_here - 1);
+                        }
+                    }
+                    if (est_all <= 0.0 || est_pairs <= 0.0) continue;
+                    if (est_pairs > 2000000.0) continue;
                     std::vector<double> seen(W, 0.0), tot_mass(W, 0.0);
-                    std::map<std::pair<int, int>, double> both, bhatt_num;
                     double all = 0.0, pairs = 0.0;
                     std::vector<std::pair<int, double>> here;
+                    std::vector<size_t> touched;
+                    std::unordered_map<uint64_t, std::pair<double, double>> sparse_pairs;
+                    if (dense) touched.reserve(std::min<size_t>(W * W, size_t(est_pairs) + 16));
+                    else sparse_pairs.reserve(std::min<size_t>(size_t(est_pairs) * 2 + 16, 4000000));
                     for (const auto& [k, v] : cells) {
                         here.clear();
                         for (const auto& [i, c] : v) if (c >= thr) here.emplace_back(i, c);
@@ -607,33 +672,56 @@ struct LinkedLayout {
                             for (size_t j = i + 1; j < here.size(); ++j) {
                                 const int wj = here[j].first;
                                 const double cj = here[j].second;
-                                both[{wi, wj}] += 1.0;
-                                bhatt_num[{wi, wj}] += std::sqrt(ci * cj);
+                                const double sc = std::sqrt(ci * cj);
+                                if (dense) {
+                                    const size_t idx = size_t(wi) * W + size_t(wj);
+                                    if (both_d[idx] == 0.0) touched.push_back(idx);
+                                    both_d[idx] += 1.0;
+                                    bhatt_d[idx] += sc;
+                                } else {
+                                    const uint64_t pk = (uint64_t(uint32_t(wi)) << 32) | uint32_t(wj);
+                                    auto& pr = sparse_pairs[pk];
+                                    pr.first += 1.0;
+                                    pr.second += sc;
+                                }
                                 pairs += 1.0;
                             }
                         }
                     }
-                    if (all <= 0.0 || pairs <= 0.0) continue;
-                    for (const auto& [ab, t] : both) {
-                        if (t < 3.0) continue;
-                        const size_t a = size_t(ab.first), b = size_t(ab.second);
+                    auto eval_pair = [&](size_t a, size_t b, double t, double bn) {
+                        if (t < 5.0) return;
                         const double chance = 2.0 * pairs * seen[a] * seen[b] / (all * all);
                         const double lp = log_pois_upper(t, chance);
-                        if (lp > limit) continue;
+                        if (lp > limit) return;
                         const double excess_frac = std::max(0.0, 1.0 - chance / t);
-                        const double bhatt = bhatt_num[ab] / std::sqrt(std::max(1e-12, tot_mass[a] * tot_mass[b]));
-                        if (excess_frac * bhatt <= 0.5) continue;
+                        const double bhatt = bn / std::sqrt(std::max(1e-12, tot_mass[a] * tot_mass[b]));
+                        if (excess_frac * bhatt <= 0.5) return;
                         if (lp < best_p[a] || (lp == best_p[a] && (best[a] < 0 || parts[x].wells[b].seq < parts[x].wells[size_t(best[a])].seq))) { best_p[a] = lp; best[a] = int(b); }
                         if (lp < best_p[b] || (lp == best_p[b] && (best[b] < 0 || parts[x].wells[a].seq < parts[x].wells[size_t(best[b])].seq))) { best_p[b] = lp; best[b] = int(a); }
+                    };
+                    if (dense) {
+                        for (size_t idx : touched) {
+                            eval_pair(idx / W, idx % W, both_d[idx], bhatt_d[idx]);
+                            both_d[idx] = 0.0;
+                            bhatt_d[idx] = 0.0;
+                        }
+                    } else {
+                        for (const auto& [pk, pr] : sparse_pairs) eval_pair(size_t(pk >> 32), size_t(pk & 0xffffffffULL), pr.first, pr.second);
                     }
                 }
                 std::vector<int> root(W);
                 for (size_t a = 0; a < W; ++a) root[a] = parts[x].wells[a].same_as >= 0 ? parts[x].wells[a].same_as : int(a);
                 auto find = [&](int a) { for (size_t hop = 0; hop <= W && root[size_t(a)] != a; ++hop) a = root[size_t(a)]; return a; };
-                for (size_t a = 0; a < W; ++a) if (best[a] >= 0) {
-                    const int i = find(int(a)), j = find(best[a]);
+                // Reciprocal mutual best-partner merges only (no transitive chains collapsing unrelated wells);
+                // keep the well with higher full-library count (breaking exact ties lexicographically by sequence).
+                for (size_t a = 0; a < W; ++a) {
+                    const int b = best[a];
+                    if (b < 0 || size_t(b) <= a || best[size_t(b)] != int(a)) continue;
+                    const int i = find(int(a)), j = find(b);
                     if (i != j) {
-                        const bool i_first = parts[x].wells[size_t(i)].seq <= parts[x].wells[size_t(j)].seq;
+                        const bool i_first = (full_cnt[size_t(i)] != full_cnt[size_t(j)])
+                            ? (full_cnt[size_t(i)] > full_cnt[size_t(j)])
+                            : (parts[x].wells[size_t(i)].seq <= parts[x].wells[size_t(j)].seq);
                         root[size_t(i_first ? j : i)] = i_first ? i : j;
                     }
                 }
@@ -647,11 +735,13 @@ struct LinkedLayout {
                 }
             }
         }
+        if (is_v2) sync_partners_to_v2();
         return any_merged;
     }
 
     std::string sub_str() const { std::ostringstream o; o.precision(6); for (auto& r : sub) for (double x : r) o << ' ' << x; return o.str(); }
     std::string dump() const {
+        if (is_v2) return v2.dump();
         std::ostringstream o; o.precision(6);
         o << "M1 " << T << ' ' << J << ' ' << ins << ' ' << del << ' ' << brk << ' ' << stay << ' ' << err << ' ' << indel << sub_str() << ' ' << ua << ' ' << ub << ' ' << consensus;
         for (float x : start) o << ' ' << x;
@@ -662,6 +752,13 @@ struct LinkedLayout {
         return o.str();
     }
     bool parse(const std::string& s) {
+        is_v2 = false;
+        if (s.rfind("V2 ", 0) == 0) {
+            if (!v2.parse(s)) return false;
+            is_v2 = true;
+            sync_from_v2();
+            return true;
+        }
         auto ok_log = [](float x, bool strictly_neg) {
             return std::isfinite(x) && x >= -1000.0f && (strictly_neg ? x < 0.0f : x <= 0.0f);
         };

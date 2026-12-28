@@ -61,5 +61,6 @@ int main(int argc, char** argv) {
     vernier::LinkedLayout::Work k; std::vector<uint8_t> buf; int well[16], u0, u1, told = 0;
     for (const auto& r : s[0]) { told += l.decode(r.data(), int(r.size()), k, buf, well, u0, u1); for (int n : {0, 1, 7, 40}) l.decode(r.data() + 3, n, k, buf, well, u0, u1); }
     std::cout << "split pool done, " << told << " of 6000 follow the template\n";
+    { vernier::LinkedLayout default_m1; vernier::LinkedLayout::Work mw; std::vector<uint8_t> mbuf; int mwell[4]{}; int mu0 = 0, mu1 = 0; if (default_m1.decode("ACGTACGT", 8, mw, mbuf, mwell, mu0, mu1)) return 1; }
     return told < 5700;
 }

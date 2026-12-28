@@ -1644,16 +1644,29 @@ class Reader {
     // it tells most goes first. A share below FEW does not count: copies misread, or mixed up between cells.
     bool place_leaves() {
         if (N.size() < 2) return false;
-        const Flags one = once(value(N), P, use);
+        const Ids t = value(N);
+        const Flags one = once(t, P, use);
+        std::vector<int64_t> r;
+        Flags have(n, 0);
+        for (size_t i = 0; i < n; ++i)
+            if (t[i] >= 0 && !have[size_t(t[i])]) {
+                have[size_t(t[i])] = 1;
+                r.push_back(int64_t(i));
+            }
         Ids place(n);
         for (size_t i = 0; i < n; ++i) place[i] = P.id[i][0];
         int out = -1;
         double top = FEW;
         for (int k : N) {
+            // A discrete barcode well list (chance <= LIST) can correlate weakly with transcript place
+            // on multiplexed multi-tissue or twin-primer libraries, whereas recurrent 5' TSS or bulk-RNA
+            // cDNA on the barcode mate is deterministically predicted by transcript place (by_place > HALF).
+            const bool is_list = N.size() >= 3 && chance(seg(word(k).seg), C[size_t(word(k).seg)], word(k), r, 0) <= LIST;
             std::vector<int> rest = N;
             drop(rest, k);
             const double by_place = share(place, k, one);
-            if (by_place > top && by_place > share(value(rest), k, one)) {
+            const double floor_place = is_list ? std::max(top, HALF) : top;
+            if (by_place > floor_place && by_place > share(value(rest), k, one)) {
                 top = by_place;
                 out = k;
             }
@@ -1893,7 +1906,20 @@ class Reader {
                     while (u.a < u.b && !open(s, u.a)) ++u.a;
                     while (u.b > u.a && !open(s, u.b - 1)) --u.b;
                     bool before = true;
-                    if (u.a == u.b || gap(u, &before) > NEAR) continue;
+                    auto eff_gap = [&](const Run& r, bool* bef = nullptr) -> int {
+                        int d = gap(r, bef);
+                        if (d <= NEAR) return d;
+                        int lp = -1, rp = seg(r.s).L;
+                        for (int j = 0; j < r.a; ++j) if (is[size_t(r.s)][size_t(j)]) lp = j;
+                        for (int j = seg(r.s).L - 1; j >= r.b; --j) if (is[size_t(r.s)][size_t(j)]) rp = j;
+                        if (lp < 0 || rp >= seg(r.s).L) return d;
+                        int dl = 0, dr = 0;
+                        for (int j = lp + 1; j < r.a; ++j) if (open(r.s, j)) ++dl;
+                        for (int j = r.b; j < rp; ++j) if (open(r.s, j)) ++dr;
+                        if (bef) *bef = (dl <= dr);
+                        return std::min(dl, dr);
+                    };
+                    if (u.a == u.b || eff_gap(u, &before) > NEAR) continue;
                     Ids t = twins;
                     double so_far = 0, noise_then = 0;
                     int q = 0;
@@ -1933,7 +1959,19 @@ class Reader {
         for (const Run& u : free) {
             auto rank = [&](const Run& x) {
                 const int len = x.b - x.a;
-                return len < 4 ? std::array<int, 3>{1, -len, 0} : std::array<int, 3>{0, gap(x), -len};
+                int gd = gap(x);
+                if (gd > NEAR) {
+                    int lp = -1, rp = seg(x.s).L;
+                    for (int j = 0; j < x.a; ++j) if (is[size_t(x.s)][size_t(j)]) lp = j;
+                    for (int j = seg(x.s).L - 1; j >= x.b; --j) if (is[size_t(x.s)][size_t(j)]) rp = j;
+                    if (lp >= 0 && rp < seg(x.s).L) {
+                        int dl = 0, dr = 0;
+                        for (int j = lp + 1; j < x.a; ++j) if (open(x.s, j)) ++dl;
+                        for (int j = x.b; j < rp; ++j) if (open(x.s, j)) ++dr;
+                        gd = std::min(dl, dr);
+                    }
+                }
+                return len < 4 ? std::array<int, 3>{1, -len, 0} : std::array<int, 3>{0, gd, -len};
             };
             if (u.b - u.a >= INDEX && (!best || rank(u) < rank(*best))) best = &u;
         }

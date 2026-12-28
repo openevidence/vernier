@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.9.9** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.9.10** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
@@ -30,6 +30,23 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 83.6 s (16 threads) into 3.34 GB (SI) (3,181.0 MiB) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.9.10
+
+- **Reactive content-hashed stack provenance (`adata.uns["vernier_provenance"]`):** Both `map_and_quantify()` and `merge_shards()` emit a deterministic HDF5-safe provenance record (`schema_version`, `vernier_version`, `index_sha256`, `chemistry_spec_sha256`, `input_fastqs_fingerprint`, `counts_sha256`, and top-level Merkle digest `provenance_sha256`), invariant to input directory/filename moves, `merge_shards()` shard order, HDF5 NumPy round-trips, duplicate CSR indices, `float64` subnormal underflow, and `1t` vs `4t` execution, with 592.0 ms median full-matrix hashing overhead across Open-7 (under 50 ms on unit-scale matrices).
+- **Split-pool multi-version linker & middle-UMI recovery:** Restores K=1..4 MDL mixture Profile-HMM decoding alongside the Bet B layout solver, allows UMI spans between combinatorial barcode parts, and keeps a K=1 per-column-absent fallback when a multi-version split would drop over 25% of reads—restoring exact cell counts on multi-version split-pool linkers (398–416 to 219–220 cells), variable 4-bp linker fillers (2/3 seeds 100% UMI recovery, all 3/3 exact cell counts), UMI-between-parts libraries (exit 3 to 219–220 cells), and real `sci-RNA-seq3` (`SRR20650760`, 539 to 76,520 / 200,000 mapped reads).
+- **Production split-pool & `.sra` hardening:** Protects discrete combinatorial well lists (`N >= 3`) from weak tissue/primer correlation eviction in `place_leaves()` (fixing `SRR31111778` 974M-read full-`.sra` Block 3 recovery `[[10,18],[48,56],[78,86]]`), requires reciprocal mutual-best partners with full-library count tie-breaking plus an `O(N)` saturated-level skip and dense/hash tables in `merge_partners_from_counts()` (eliminating BD Rhapsody ghost-well overwrites and cutting 1M-read `DNBelab C4` `SRR39879322` partner-merge time 85x from 5.56 s to 0.07 s), and moves `.sra` pilot and reader loops onto the single `PacketTeam` worker pool (eliminating `2x` `libgomp`-vs-`PacketTeam` thread oversubscription on high-core `.sra` runs).
+
+| Open-7 paired verification (16t, same VM) | v0.9.9 | v0.9.10 | Delta |
+|---|---:|---:|---:|
+| Blind layout recovery | 7 / 7 | 7 / 7 | exact parity |
+| Mean barcode Jaccard vs Cell Ranger | 0.608085 | 0.608085 | 0.000000 |
+| Max count diff (`max_dX`) / call prob diff (`max_dp`) | — | 0.0 / 0.0 | bit-exact |
+| Open-7 total probe time (s) | 15.21 | 15.44 | +0.26 s |
+| Open-7 total map wall time (s) | 574.9 | 578.9 | +8.0 s |
+| Open-7 max peak RSS (MB) | 2062.8 | 2059.1 | -4.3 MB (7 / 7 sub-2.0 GiB) |
+| Live 5-seed flip share (cb-10xv2-5cl, 431,107 obs) | 0.00009278 | 0.00009278 | bit-exact |
+| Reproducible `provenance_sha256` on Open-7 | — | 7 / 7 | 592.0 ms median CSR hash |
 
 ## What's new in v0.9.9
 
@@ -501,7 +518,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026vernier,
   author  = {Tarashansky, Alexander},
   title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
-  version = {0.9.9},
+  version = {0.9.10},
   year    = {2026},
   url     = {https://github.com/openevidence/vernier}
 }

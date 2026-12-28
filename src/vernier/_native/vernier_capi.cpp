@@ -1173,11 +1173,24 @@ struct MinHashPilot {
 // Learns a linked layout again from the technical reads with the smallest hashes in the library, so that the order of the reads
 // in the file does not matter. Where the parts lie stays as the pilot showed it.
 static void refit_linked(LinkedLayout& linked, std::vector<MinHashPilot>& samples, int nt) {
-    MinHashPilot all(layout::PILOT);
+    MinHashPilot all(4 * layout::PILOT);
     for (auto& s : samples) for (const auto& it : s.extract_items()) all.consider_key(it.key, it.seq);
     const auto reads = all.extract();
     LinkedLayout again;
-    if (!reads.empty() && again.fit(reads, linked.frame(reads), nt)) linked = std::move(again);
+    if (reads.empty()) return;
+    const size_t n_chk = std::min<size_t>(reads.size(), 4000);
+    size_t cur_ok = 0;
+    {
+        LinkedLayout::Work wk; std::vector<uint8_t> buf; int wl[16], u0 = 0, u1 = 0;
+        for (size_t i = 0; i < n_chk; ++i)
+            cur_ok += linked.decode(reads[i].data(), int(reads[i].size()), wk, buf, wl, u0, u1);
+    }
+    const double cur_told = double(cur_ok) / double(n_chk);
+    if (linked.is_v2) {
+        if (again.fit_mixture(reads, nt) && again.parts.size() == linked.parts.size() && again.told >= cur_told - 0.05) linked = std::move(again);
+    } else if (again.fit(reads, linked.frame(reads), nt) && again.told >= cur_told - 0.05) {
+        linked = std::move(again);
+    }
 }
 
 // The cDNA of many molecules, those with the smallest hashes whatever the order of the reads, gathered by all threads together.
@@ -2942,7 +2955,7 @@ const char* vernier_map_and_quantify_paired_ex(
             std::vector<MinHashPilot> tls_mhp, tls_tech;
             tls_mhp.reserve(static_cast<size_t>(p_nt));
             for (int i = 0; i < p_nt; ++i) tls_mhp.emplace_back(1000);
-            if (linked_refit) for (int i = 0; i < p_nt; ++i) tls_tech.emplace_back(layout::PILOT);
+            if (linked_refit) for (int i = 0; i < p_nt; ++i) tls_tech.emplace_back(4 * layout::PILOT);
             const int sra_ulen_chk = (!is_ss3 && !is_smartseq && !is_linked && umi_span.second > umi_span.first) ? (umi_span.second - umi_span.first) : 0;
             const uint64_t sra_full_umi_mask = (sra_ulen_chk > 0 && sra_ulen_chk <= 64) ? ((sra_ulen_chk == 64) ? ~0ULL : ((1ULL << sra_ulen_chk) - 1ULL)) : 0ULL;
             std::vector<uint64_t> tls_umi_acgt(static_cast<size_t>(p_nt), 0ULL);
@@ -2958,12 +2971,16 @@ const char* vernier_map_and_quantify_paired_ex(
             const uint64_t parts = uint64_t(p_nt);
             const uint64_t stride = (BATCH + parts - 1) / parts;
             const uint64_t longest = (pilot_end + parts - 1) / parts;
+            std::mutex p_err_mu;
+            std::vector<uint64_t> p_read_loc(static_cast<size_t>(p_nt), 0ULL);
             for (uint64_t base = 0; base < longest; base += stride) {
-                #pragma omp parallel for num_threads(p_nt) schedule(static, 1) reduction(+:pilot_spots_read)
-                for (int part = 0; part < p_nt; ++part) {
+                std::fill(p_read_loc.begin(), p_read_loc.end(), 0ULL);
+                workers.run([&](int part) {
+                    if (part >= p_nt) return;
                     const uint64_t begin = pilot_end * uint64_t(part) / parts;
                     const uint64_t end = pilot_end * uint64_t(part + 1) / parts;
                     const uint64_t lo = begin + base, hi = std::min(end, lo + stride);
+                    uint64_t loc_read = 0;
                     try {
                         auto& cur = readers[static_cast<size_t>(part)];
                         if (!base) cur.open(sra_path, slay, /*need_qual=*/false);
@@ -2973,7 +2990,7 @@ const char* vernier_map_and_quantify_paired_ex(
                             int64_t rid = slay.first_row + static_cast<int64_t>(idx_s);
                             const int tech_seg_p = (!is_smartseq && !is_ss3) ? ((cb_stream == 0) ? 0 : 1) : -1;
                             if (cur.read_spot(rid, cdna_seg, tech_seg_p, false, false, ps, pq, dummy1, dummy2)) {
-                                pilot_spots_read++;
+                                loc_read++;
                                 if (__builtin_expect(sra_full_umi_mask != 0ULL && tls_umi_acgt[static_cast<size_t>(part)] != sra_full_umi_mask, 0) &&
                                     tech_seg_p >= 0 && int(dummy1.size()) >= umi_span.second) {
                                     tls_umi_any[static_cast<size_t>(part)] = 1;
@@ -3000,10 +3017,12 @@ const char* vernier_map_and_quantify_paired_ex(
                             }
                         }
                     } catch (const std::exception& e) {
-                        #pragma omp critical(sra_perr)
-                        { if (p_err.empty()) p_err = e.what(); }
+                        const std::lock_guard<std::mutex> lk(p_err_mu);
+                        if (p_err.empty()) p_err = e.what();
                     }
-                }
+                    p_read_loc[static_cast<size_t>(part)] = loc_read;
+                });
+                for (uint64_t v : p_read_loc) pilot_spots_read += v;
                 if (!p_err.empty()) throw std::runtime_error(p_err);
                 merge_words();
             }
@@ -3110,8 +3129,10 @@ const char* vernier_map_and_quantify_paired_ex(
                 uint64_t c_umi = 0, c_int = 0;
 
                 uint64_t chunk_spots_read = 0;
-                #pragma omp parallel for num_threads(r_nt) schedule(static, 1) reduction(+:c_umi,c_int,chunk_spots_read)
-                for (int part = 0; part < r_nt; ++part) {
+                std::mutex r_err_mu;
+                std::vector<uint64_t> loc_u(static_cast<size_t>(r_nt), 0ULL), loc_i(static_cast<size_t>(r_nt), 0ULL), loc_r(static_cast<size_t>(r_nt), 0ULL);
+                workers.run([&](int part) {
+                    if (part >= r_nt) return;
                     auto& dst = t_batches[static_cast<size_t>(part)];
                     dst.clear();
                     uint64_t lo = chunk_lo + (chunk_n * static_cast<uint64_t>(part)) / static_cast<uint64_t>(r_nt);
@@ -3131,12 +3152,17 @@ const char* vernier_map_and_quantify_paired_ex(
                                            slots ? slots[sp_i - chunk_lo] : 0);
                         }
                     } catch (const std::exception& e) {
-                        #pragma omp critical(sra_rerr)
-                        { if (r_err.empty()) r_err = e.what(); }
+                        const std::lock_guard<std::mutex> lk(r_err_mu);
+                        if (r_err.empty()) r_err = e.what();
                     }
-                    c_umi += lu;
-                    c_int += li;
-                    chunk_spots_read += lread;
+                    loc_u[static_cast<size_t>(part)] = lu;
+                    loc_i[static_cast<size_t>(part)] = li;
+                    loc_r[static_cast<size_t>(part)] = lread;
+                });
+                for (int t_i = 0; t_i < r_nt; ++t_i) {
+                    c_umi += loc_u[static_cast<size_t>(t_i)];
+                    c_int += loc_i[static_cast<size_t>(t_i)];
+                    chunk_spots_read += loc_r[static_cast<size_t>(t_i)];
                 }
                 if (!r_err.empty()) throw std::runtime_error(r_err);
                 if (chunk_spots_read != chunk_n) {
@@ -3242,7 +3268,7 @@ const char* vernier_map_and_quantify_paired_ex(
                 std::vector<MinHashPilot> tls_mhp, tls_tech;
                 tls_mhp.reserve(static_cast<size_t>(nt));
                 for (int i = 0; i < nt; ++i) tls_mhp.emplace_back(1000);
-                if (linked_refit && use_mol_dedup) for (int i = 0; i < nt; ++i) tls_tech.emplace_back(layout::PILOT);
+                if (linked_refit && use_mol_dedup) for (int i = 0; i < nt; ++i) tls_tech.emplace_back(4 * layout::PILOT);
                     uint64_t seen = 0;
                 start_plan();
                 auto sample = [&](size_t n, const Blocks& cdna, const Blocks* tech) {

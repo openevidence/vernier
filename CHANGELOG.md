@@ -2,6 +2,13 @@
 
 All notable changes to VERNIER. Historical v0.4.x–v0.5.1 numbers come from [`benchmarks/numbers.json`](benchmarks/numbers.json); v0.5.2+ deltas come from the release verification tables and release notes.
 
+## v0.9.10 (2026-12-27)
+
+- **Reactive content-hashed stack provenance (`adata.uns["vernier_provenance"]`):** Added `src/vernier/provenance.py` wired into `map_and_quantify()` and `merge_shards()` with order-invariant shard fingerprinting, unified `hash_chemistry_spec()` normalization across live and `.vsh` layouts, recursive NumPy/HDF5 coercion, and canonical non-mutating CSR hashing (`sum_duplicates()` + `float32` cast before `eliminate_zeros()`).
+- **Split-pool multi-version linker, filler, middle-UMI, and `sci-RNA-seq3` recovery:** Restored K=1..4 MDL mixture Profile-HMM decoding alongside the Bet B layout solver (with `V2` partner sync, `Frame::is_v2` refit support, whole-library `V2` coverage guard in `refit_linked()`, and K=1 per-column-absent fallback) plus between-parts UMI span discovery in `vernier_layout.hpp`.
+- **Production `.sra` & split-pool hardening:** Protected discrete well blocks (`N >= 3`) from weak transcript correlation eviction in `place_leaves()` (fixing `SRR31111778` 974M-read full-`.sra` Block 3 recovery), unified reciprocal mutual-best + full-library count survivor + `O(N)` saturated-level skip + dense/hash partner merging across `vernier_linked.hpp` and `vernier_linked_mix.hpp` (85x faster on `DNBelab C4` `SRR39879322`, zero BD Rhapsody ghost-well overwrites), and moved `.sra` pilot and reader loops onto `PacketTeam workers(nt)` (eliminating `2x` thread oversubscription on high-core `.sra` runs).
+- **Verified parity & sub-2.0 GiB footprint:** Bit-exact `0.0` `max_dX` and `0.0` `max_dp` vs v0.9.9 across all 7 Open-7 mammalian libraries (`2059.3 MB` max peak RSS, 7/7 sub-2.0 GiB), exact live 5-seed parity (`0.00009278`), 0 FP across all 5 mandatory null classes, 42/42 pytest files, 8/8 pattern-init ASan+UBSan native checks, and 4/4 strict compilers (Clang `-Wall -Wextra -Werror` 0 warnings).
+
 ## v0.9.9 (2026-12-27)
 
 ### Unified Short-Read and Long-Read Blind Layout, All-Three-Domains Prokaryotic GTF Support, and Sub-2 GiB Runtime
