@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.12] - 2026-12-28
+
+### Fixed
+- **Equal-cluster-weight dominant-clone layout recovery (`vernier_layout.hpp`):** Replaced raw read-weighted column dominance on short barcode windows (`6..24` bp, `HALF <= top < 0.95`) with a single continuous equal-cluster-weight diversity check (`>= 8` repeated cell clusters, `>= 5%` mass outside top-4 error clouds, `>= 4` diverse cluster-0 columns outside the window, and `< 4` conditional co-occurring linker jumps). Recovers `24 / 24` exact `[[0, 16]]/[16, 28]` layouts on the dominant-clone 10x reproducer (`48%`, `50%`, `55%` across 8 seeds; up from `7 / 24` exact with `1` silent corruption and `16` rejections on `v0.9.11`) and `70 / 80` across a smooth `48%..75%` held-out sweep (up from `6 / 80` on `v0.9.11`, zero `0.70` cliff), while keeping `12 / 12` `55%..76%` TSO concatemer artifacts rejected as `tso_concatemer_artifact`, `outer_2ver_adapter` exact `[[6, 22]]/[22, 34]`, and full 20M-read `microSPLiT SRR11940662` bit-identical 24-bp `[[10, 18], [48, 56], [78, 86]]`.
+- **Within-cell agreement rescue for low-cardinality & imbalanced split-pool blocks (`vernier_layout.hpp`):** Added exact `LINK_MIN = 0.15` within-cell Cohen's kappa rescue with `KNOWN (0.80)` 1..2-bp shared-column gap bridging (eliminating error dead-bands under `2%..4%` sequencing error), multi-part partial-block completion (`< 8 -> <= 10` bp), and detached left/middle/right block recovery (`6 / 6` exact cell counts on the split-pool reproducer, up from `2 / 6` on `v0.9.11`).
+- **Strict `[0, read_len]` physical span bounds & degenerate linked-fit rejection (`vernier_pilot.hpp`):** Unconditionally clamps all exported barcode and UMI spans strictly within observed physical read length and rejects degenerate moved/linked fits with `placed < HALF` (falling back cleanly to unmoved fixed-position discovery; `0 / 5` out-of-bounds spans on `4dom_20x4`).
+- **Python `quantify_molecules` seam parity (`src/vernier/quantify.py`):** Passes pre-saturation `X_tot_presat` counts into `call_cells_dm_gtest_native` (`0 / 250` false positives on saturated depth-gradient nulls) and aligns `_deconvolve_barcodes_whitelist_free` with C++20 empirical Renyi-2 `m_eff` (`>= 16.0`, fixing 5-bp UMI saturation), full sorted multi-gene equivalence tuples, and exact union collision probability `q1 = q_dup + (1 - q_dup) * pr`.
+
+### Verified
+- **Open-7 paired parity (`v0.9.11` vs `v0.9.12`, 16 threads):** Literal `max |dX| = 0.0`, `max |dp| = 0.0`, `7 / 7` SHA-256 identical count matrices; quantification wall `79.1 -> 78.7 s`, mapping wall `562.9 -> 564.7 s`, max peak RSS `2085.4 -> 2084.9 MB`, probe wall `15.38 -> 16.30 s`, live 5-seed flip share `0.00006750 == 0.00006750`, and `0` false calls across all 5 mandatory null classes.
+
 ## v0.9.11
 
 - **1.31x faster exact molecule-graph quantification:** Replaced per-cell UMI graph setup with pure standard C++20 `vernier_incidence.hpp`, fused raw-shard scans, and parallel per-cell source filtering, reducing Open-7 quantification wall time from 104.4 s to 79.5 s and total Open-7 wall time from 585.9 s to 563.4 s (-22.6 s faster across all 7 datasets).

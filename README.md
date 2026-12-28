@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 
-**v0.9.11** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
+**v0.9.12** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
 https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
@@ -30,6 +30,25 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Small, fast index.** Full human GRCh38 + GENCODE v46 builds in 83.6 s (16 threads) into 3.34 GB (SI) (3,181.0 MiB) on disk, with 4.5×–8.2× lower peak RAM than `STARsolo` and 2.8× lower than `minimap2`.
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
+
+## What's new in v0.9.12
+
+VERNIER v0.9.12 hardens blind barcode layout discovery against dominant clones and low-cardinality split-pool multiplexing, enforces unconditional physical read-length span bounds, and brings the Python `quantify_molecules()` path to exact statistical parity with the C++20 engine while preserving bit-for-bit count parity across all 7 Open-7 benchmarks.
+
+- **Equal-cluster-weight dominant-clone recovery:** Replaces raw read-weighted column dominance on short barcode windows with a continuous equal-cluster-weight diversity check, lifting dominant-clone 10x exact recovery from 7 / 24 to 24 / 24 (zero silent corruptions, zero rejections) and across a smooth 48%–75% held-out sweep from 6 / 80 to 70 / 80 while keeping 12 / 12 TSO concatemer artifacts (55%–76%) cleanly rejected.
+- **Within-cell agreement rescue for low-cardinality split-pool blocks:** Recovers balanced and imbalanced W = 2..8 sample-multiplexing blocks across left, middle, and right positions under 0%–4% sequencing error (6 / 6 exact cell counts, up from 2 / 6) while keeping 20M-read microSPLiT (SRR11940662) bit-identical at 24 bp and 2-version 5' adapters excluded.
+- **Strict physical span bounds & Python quantification parity:** Unconditionally clamps exported spans within observed read length, rejects degenerate linked fits (`placed < 0.5`), passes pre-saturation counts into `call_cells_dm_gtest_native` (0 / 250 false calls on saturated depth-gradient nulls), and uses empirical Renyi-2 effective UMI cardinality (`m_eff >= 16`) with exact union collision probability.
+
+| Metric (same-VM 16-thread paired) | v0.9.11 | v0.9.12 |
+|---|---:|---:|
+| Open-7 blind layout recovery | 7 / 7 | 7 / 7 |
+| Open-7 total quantification wall time (s) | 79.1 | 78.7 |
+| Open-7 total map wall time (s) | 562.9 | 564.7 |
+| Open-7 total probe time (s) | 15.38 | 16.30 |
+| Open-7 mean barcode Jaccard | 0.586042 | 0.586042 |
+| Open-7 mean per-cell UMI Pearson r | 0.998094 | 0.998094 |
+| Open-7 max peak RSS (MB) | 2085.4 | 2084.9 |
+| Live 5-seed flip share (cb-10xv2-5cl, 429,639 obs) | 0.00006750 | 0.00006750 |
 
 ## What's new in v0.9.11
 
@@ -504,7 +523,7 @@ Historical v0.4.2–v0.5.1 numbers below are in [`benchmarks/numbers.json`](benc
 - **Meniscus handoff (v0.4.2 baseline, Figure 3):** all 1,230 called cells plus 91,505 ambient droplets went straight into Meniscus (1.23 s), resolving T, NK, B, plasma, monocyte, dendritic, and platelet populations.
 - **Determinism:** bit-exact across 5 vs 12 threads, in-memory vs 32-shard disk spill, and read-order shuffles on 400,000 real PBMC pairs.
 
-<details><summary>Fixed internal constants (v0.9.11 complete inventory)</summary>
+<details><summary>Fixed internal constants (v0.9.12 complete inventory)</summary>
 
 VERNIER exposes zero dataset-specific tuning knobs. Substitution scores, base composition, splice PWMs, intron-length densities, transcript position profiles, per-gene allele frequencies, base-quality calibration, strandness, and the shuffle-null location are calibrated from the GTF and the reads. Principal fixed constants in `src/`:
 
@@ -515,6 +534,7 @@ VERNIER exposes zero dataset-specific tuning knobs. Substitution scores, base co
 | Source filtering, strand & null calibration (`vernier_source.hpp`, `vernier_capi.cpp`) | `ORDINARY = 0.001` base scale and `CONSPECIFIC = 0.005` (~95% ANI boundary) in `vernier_source.hpp`; continuous gene-fraction `cell_private_loci` test across expressed genes (replacing the fixed leave-top-2 ceiling, smooth posterior weight `w = (1 - r)/(1 - r + 4r)` excluding `UINT32_MAX` multi-gene sentinel); order- and strand-invariant min-hash pilot of 1,000 reads (unified across paired, single-end FASTQ, and `.sra`, 250 shuffles); barcoded `one_way` gene-level exon-vs-intron strand calibration (`n_exon_genes > 0`, two-sided `|z| >= 3.2905` at α = 10⁻³); single α = 10⁻³ (9.966 bits); Karlin–Altschul bound `log2(G * L)`; MDL mixture `Q_mix = (1/5)(Q_0 + Q_KT1 + Q_KT2 + Q_KT3 + Q_per)` (periods 1..12, KT α = 0.5) | Calibrated to universal ~95% ANI species boundary while retaining 1-4 hypermutated SHM genes and 3%-4% conspecific strains |
 | Unified short- & long-read layout (`vernier_layout.hpp`, `vernier_pilot.hpp`, `chemistry.py`, `vernier_linked.hpp`) | `PILOT = 40000`, `MOLECULE = 1600`, `WIDTH = 160`, `ERROR = 0.01`, `LIST = 0.25`; 12 audited open sensitive constants (`HALF = 0.625`, `NEARLY = 0.9`, `KNOWN = 0.8`, `NEAR = 8`, `SEED = 16`, `LOW = 10`, `L1466_edge_half = 0.5`, `L1860_agree_thresh = 0.5`, `L1875_cover_end = 0.25`, `L1983_told_sure = 0.5`, `PILOT_TAG = 30`, `CHEM_TECH_WIN = 70`) |
 | Quantification & cell caller (`vernier_quant.hpp`, `vernier_incidence.hpp`) | 32 spill shards (`VERNIER_SPILL_RECORDS` = 4M, shard format v2 + `SHARD_FLAG_HAS_GENIC_Q8`); pure C++20 CSR molecule-graph incidence (`vernier_incidence.hpp`); exact big-integer `WeightProduct` multi-gene UMI weighting; per-gene union-probability barcode deconvolution `q1(g) = q_dup + (1 - q_dup) * p_r(g)` (`q_dup` in `[0.05, 0.95]`, `p_r` in `[1e-12, 0.999]`, `m_space` floor `16.0`, parent ≥ 10 reads, `20.0`x prior, zero-overlap cap `-4.0`/`-15.0`); strict zero-leakage per-cell EM with `usual[g]` and unnormalized same-locus `PositionModel` confined to pure-tie initialization `(1 + lib_uniq_cells) * usual[g]` (tol 1e-3, max 200 iters); cavity inversion (256-point geometric λ table, `MAX_C` 128, `C_max` ≤ 512); 64-bit `int64_t` compositional cell caller (`n_mc = 2048`, asymptotic draw above `1e7`, BH FDR 0.01) | Eliminates hardcoded `-1.5` LBF penalty, phantom EM leakage, and 32-bit cell-caller integer overflow while running 1.31x faster |
+| Dominant-clone & split-pool rescue (`v0.9.12`) | `vernier_layout.hpp`, `vernier_pilot.hpp`, `quantify.py` | `W in [6, 24]`, `Lc <= 16`, `top in [HALF, 0.95)`, `>= 8` repeated clusters, `>= 5%` non-top-4 mass, `>= 4` cluster-0 diverse outside cols (`< 0.60`), `< 4` co-occurring linker jumps (`>= 0.90`, `+0.12`), `>= 5` repeated told tuples; `LINK_MIN = 0.15`, `<= 2`-bp `KNOWN (0.80)` gap bridge, multi-part completion `< 8 -> <= 10` bp, detached block `>= 4` bp / `>= 3` agreeing; linked fit `placed >= HALF` + `[0, read_len]` clamp; Python `m_space = max(16.0, m_eff)` |
 
 </details>
 

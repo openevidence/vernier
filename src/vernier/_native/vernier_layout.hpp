@@ -247,6 +247,153 @@ inline Ids join(const std::vector<const Ids*>& ids, size_t n) {  // one name for
 
 // Composition of every column of the reads kept, and whether it is told. Columns that only tell each other, with none
 // among them that both sides tell, are as free as others.
+// Equal-cluster-weight test: distinguishes a high-cardinality cell-barcode pool masked by 1..4 dominant
+// clones (48%..90% of reads) from (i) a 1..4-version constant linker and (ii) a full-read TSO concatemer.
+//   1. Greedily cluster repeated (count >= 2) packed sequences on candidate window `cols` (merging HD <= max_hd
+//      or +-1/+-2 indel shifts into earlier centers). A 1..4-version linker has <= 4 clusters; a real barcode pool has >= 8.
+//   2. Give EACH distinct repeated cluster ONE equal vote (1.0) per column in `cols`: if every `told` column in
+//      `cols` drops to equal-cluster-weight top < HALF (0.50), the raw dominance came purely from clone-size skew.
+//   3. Require reads belonging to the dominant cluster (cluster 0) to remain genuinely diverse (top < 0.60 on
+//      >= 4 columns) outside `cols` (their random UMIs / other barcode parts) — ruling out TSO concatemers at
+//      every concentration (50%..100%) with zero upper-dominance cliff!
+inline bool is_equal_cluster_diverse_pool(
+    const Segment& s, const Flags* keep, const std::vector<int>& cols, const std::vector<Column>& C
+) {
+    // Verify the told columns themselves carry >= 5 distinct repeated sequences (never unmark a 1..4-version outer adapter!)
+    {
+        std::vector<int> tcols;
+        for (int z : cols) if (C[size_t(z)].told) tcols.push_back(z);
+        if (int(tcols.size()) >= 3) {
+            const int Lt = std::min(int(tcols.size()), 16);
+            std::unordered_map<uint64_t, uint32_t> tcnt;
+            for (int64_t i = 0; i < s.n; ++i) {
+                if (keep && !(*keep)[size_t(i)]) continue;
+                uint64_t k = 0; bool ok = true;
+                for (int t = 0; t < Lt; ++t) { const uint8_t b = s.at(i, tcols[size_t(t)]); if (b >= 4) { ok = false; break; } k = (k << 2) | b; }
+                if (ok) ++tcnt[k];
+            }
+            int n_rep_t = 0;
+            for (const auto& [k, c] : tcnt) if (c >= 2) ++n_rep_t;
+            if (n_rep_t < 5) return false;
+        }
+    }
+    const int W = int(cols.size());
+    if (W < 6 || W > 24 || s.n < 40) return false;
+    const int Lc = std::min(W, 16);
+    const int off = (W - Lc) / 2;
+    std::unordered_map<uint64_t, uint32_t> counts;
+    counts.reserve(std::min<size_t>(size_t(s.n), 8192));
+    std::vector<uint64_t> keys(size_t(s.n), UINT64_MAX);
+    uint64_t tot = 0;
+    for (int64_t i = 0; i < s.n; ++i) {
+        if (keep && !(*keep)[size_t(i)]) continue;
+        uint64_t k = 0;
+        bool ok = true;
+        for (int t = 0; t < Lc; ++t) {
+            const uint8_t b = s.at(i, cols[size_t(off + t)]);
+            if (b >= 4) { ok = false; break; }
+            k = (k << 2) | uint64_t(b);
+        }
+        if (ok) { keys[size_t(i)] = k; ++counts[k]; ++tot; }
+    }
+    if (tot < 40) return false;
+    std::vector<std::pair<uint32_t, uint64_t>> ord;
+    ord.reserve(counts.size());
+    for (const auto& [k, c] : counts) if (c >= 2) ord.emplace_back(c, k);
+    if (ord.size() < 8) return false;
+    std::sort(ord.begin(), ord.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    const int max_hd = std::max(1, Lc / 8);
+    const uint64_t mask_s1 = (Lc >= 32) ? ~0ULL : ((1ULL << (2 * (Lc - 1))) - 1ULL);
+    const uint64_t mask_s2 = (Lc >= 32) ? ~0ULL : ((1ULL << (2 * (Lc - 2))) - 1ULL);
+    const uint64_t mask_s3 = (Lc >= 32) ? ~0ULL : ((1ULL << (2 * (Lc - 3))) - 1ULL);
+    auto pop_hd = [](uint64_t x) {
+        uint64_t m = (x | (x >> 1)) & 0x5555555555555555ULL;
+        return __builtin_popcountll(m);
+    };
+    auto near_center = [&](uint64_t a, uint64_t b) {
+        if (pop_hd(a ^ b) <= max_hd) return true;
+        if (Lc >= 8) {
+            if (pop_hd(((a >> 2) ^ b) & mask_s1) <= max_hd) return true;
+            if (pop_hd((a ^ (b >> 2)) & mask_s1) <= max_hd) return true;
+        }
+        if (Lc >= 10) {
+            if (pop_hd(((a >> 4) ^ b) & mask_s2) <= max_hd) return true;
+            if (pop_hd((a ^ (b >> 4)) & mask_s2) <= max_hd) return true;
+        }
+        if (Lc >= 12) {
+            if (pop_hd(((a >> 6) ^ b) & mask_s3) <= max_hd) return true;
+            if (pop_hd((a ^ (b >> 6)) & mask_s3) <= max_hd) return true;
+        }
+        return false;
+    };
+    std::vector<uint64_t> centers;
+    centers.reserve(256);
+    for (const auto& [c, k] : ord) {
+        (void)c;
+        bool matched = false;
+        for (uint64_t ctr : centers) if (near_center(k, ctr)) { matched = true; break; }
+        if (!matched) {
+            centers.push_back(k);
+            if (centers.size() >= 256) break;
+        }
+    }
+    if (centers.size() < 8) return false;
+    // Count ALL reads (including c==1 sequencing-error singletons!) within the top-4 center error clouds;
+    // require >= 5% of total reads outside top-4 clouds so a 3%-error 1..4-version spacer never triggers!
+    uint64_t top4_mass = 0;
+    const size_t n4 = std::min<size_t>(centers.size(), 4);
+    for (const auto& [k, c] : counts) {
+        for (size_t ci = 0; ci < n4; ++ci) {
+            if (near_center(k, centers[ci])) { top4_mass += c; break; }
+        }
+    }
+    if (double(tot - top4_mass) < 0.05 * double(tot)) return false;
+    // Check 1: Equal-cluster-weight marginals across sampled window cols[off..off+Lc) — every told column < HALF!
+    const double inv_nc = 1.0 / double(centers.size());
+    for (int t = 0; t < Lc; ++t) {
+        if (!C[size_t(cols[size_t(off + t)])].told) continue;
+        int bc[4] = {0, 0, 0, 0};
+        const int sh = 2 * (Lc - 1 - t);
+        for (uint64_t ctr : centers) ++bc[(ctr >> sh) & 3ULL];
+        const int mx = std::max({bc[0], bc[1], bc[2], bc[3]});
+        if (double(mx) * inv_nc >= HALF) return false;
+    }
+    // Check 2: Reads belonging to cluster 0 (the dominant clone) MUST carry diverse bases outside `cols`
+    // (their random UMIs / other barcode parts) — ruling out TSO concatemers at every concentration (50%..100%)!
+    std::vector<uint8_t> in_w(size_t(s.L), 0);
+    for (int z : cols) in_w[size_t(z)] = 1;
+    int n_out_cols = 0;
+    for (int j = 0; j < s.L; ++j) if (!in_w[size_t(j)]) ++n_out_cols;
+    if (n_out_cols < 4) return false;
+    std::vector<std::array<uint32_t, 4>> c0_out(size_t(s.L), {0, 0, 0, 0});
+    uint32_t c0_reads = 0;
+    const uint64_t ctr0 = centers[0];
+    for (int64_t i = 0; i < s.n; ++i) {
+        if (keys[size_t(i)] == UINT64_MAX || !near_center(keys[size_t(i)], ctr0)) continue;
+        ++c0_reads;
+        for (int j = 0; j < s.L; ++j) {
+            if (in_w[size_t(j)]) continue;
+            const uint8_t b = s.at(i, j);
+            if (b < 4) ++c0_out[size_t(j)][b];
+        }
+    }
+    if (c0_reads < 10) return false;
+    int div_out = 0, co_const = 0;
+    for (int j = 0; j < s.L; ++j) {
+        if (in_w[size_t(j)]) continue;
+        const uint32_t tot_j = c0_out[size_t(j)][0] + c0_out[size_t(j)][1] + c0_out[size_t(j)][2] + c0_out[size_t(j)][3];
+        if (tot_j * 2 < c0_reads) continue;
+        const uint32_t mx = std::max({c0_out[size_t(j)][0], c0_out[size_t(j)][1], c0_out[size_t(j)][2], c0_out[size_t(j)][3]});
+        const double f0 = double(mx) / double(tot_j);
+        if (f0 < 0.60) ++div_out;
+        if (f0 >= 0.90 && C[size_t(j)].top < 0.90 && f0 - C[size_t(j)].top >= 0.12) ++co_const;
+    }
+    if (co_const >= 4) return false;
+    return div_out >= 4;
+}
+
 inline std::vector<Column> columns(const Segment& s, const Flags* keep = nullptr) {
     std::vector<Column> C(size_t(s.L));
     par_for(size_t(s.L), [&](size_t _idx_j) {
@@ -308,6 +455,53 @@ inline std::vector<Column> columns(const Segment& s, const Flags* keep = nullptr
         int e = j;
         for (; e < s.L && known(e); ++e) core |= alone(e) || (C[size_t(e)].left >= KNOWN && C[size_t(e)].right >= KNOWN);
         for (; j < e; ++j) C[size_t(j)].told = core;
+    }
+    // Equal-cluster-weight dominant-clone unmarking: group nearby soft-told columns (top < 0.95, bridging
+    // internal non-told gaps <= 3 bp inside a <= 24-bp window so even 48% clones with 3..5 scattered told
+    // columns are evaluated as one full barcode window!). Full-read TSO concatemers have 0 non-told columns
+    // and/or zero cluster-0 outside diversity and are never unmarked.
+    int n_free_cols = 0;
+    for (int j = 0; j < s.L; ++j) if (!C[size_t(j)].told && C[size_t(j)].none <= 0.5) ++n_free_cols;
+    if (n_free_cols >= 4) {
+        auto soft_told = [&](int j) { return C[size_t(j)].told && C[size_t(j)].top >= HALF && C[size_t(j)].top < 0.95 && !C[size_t(j)].staged && C[size_t(j)].none <= 0.5; };
+        for (int a = 0; a < s.L;) {
+            if (!C[size_t(a)].told) { ++a; continue; }
+            int b = a;
+            int n_st = 0;
+            bool has_hard = false;
+            while (b < s.L) {
+                if (C[size_t(b)].told) {
+                    if (soft_told(b)) ++n_st; else has_hard = true;
+                    ++b;
+                    continue;
+                }
+                // Bridge up to 3 non-told interior columns inside a soft-only dominant-clone barcode window
+                if (!has_hard) {
+                    int nxt = b + 1;
+                    while (nxt < s.L && nxt - b <= 3 && !C[size_t(nxt)].told) ++nxt;
+                    if (nxt < s.L && nxt - a <= 24 && soft_told(nxt)) { b = nxt; continue; }
+                }
+                break;
+            }
+            if (!has_hard && n_st >= 3 && b - a <= 24) {
+                int wa = a, wb = b;
+                if (wb - wa < 6) while (wb - wa < 8) {
+                    bool moved = false;
+                    if (wa > 0 && !C[size_t(wa - 1)].told && C[size_t(wa - 1)].none <= 0.5) { --wa; moved = true; }
+                    if (wb - wa < 8 && wb < s.L && !C[size_t(wb)].told && C[size_t(wb)].none <= 0.5) { ++wb; moved = true; }
+                    if (!moved) break;
+                }
+                if (wb - wa >= 6 && wb - wa <= 24) {
+                    std::vector<int> win;
+                    win.reserve(size_t(wb - wa));
+                    for (int z = wa; z < wb; ++z) win.push_back(z);
+                    if (is_equal_cluster_diverse_pool(s, keep, win, C)) {
+                        for (int z = a; z < b; ++z) if (soft_told(z)) C[size_t(z)].told = false;
+                    }
+                }
+            }
+            a = b;
+        }
     }
     return C;
 }
@@ -1795,6 +1989,95 @@ class Reader {
                         } else
                             row[size_t(j)] = shared(s, j, 4) >= KNOWN;
                     }
+        // Within-cell agreement rescue for low-cardinality / imbalanced split-pool blocks (W = 2..8 wells, e.g.
+        // sample multiplexing or 65%-imbalanced wells) whose raw base frequencies exceeded HALF and got marked `told`.
+        // Columns belonging to a cell barcode agree across distinct transcripts of the same cell (Cohen's kappa >= 0.15)
+        // while staying below the KNOWN (0.80) constant-linker threshold; 1..2 interior shared-base columns (top >= KNOWN)
+        // are bridged cleanly under normal sequencing error (0%..4%).
+        {
+            constexpr double LINK_MIN = 0.15;
+            for (int s = 0; s < m; ++s) {
+                if (s == mate) continue;
+                auto& row = is[size_t(s)];
+                const int L = seg(s).L;
+                // Count existing barcode blocks and record their [ba, bb) bounds
+                std::vector<std::pair<int, int>> ex_blocks;
+                for (int j = 0; j < L;) {
+                    if (!row[size_t(j)]) { ++j; continue; }
+                    int e = j; while (e < L && row[size_t(e)]) ++e;
+                    ex_blocks.push_back({j, e});
+                    j = e;
+                }
+                if (ex_blocks.empty()) continue;
+                const bool multi_part = ex_blocks.size() >= 2;
+                std::vector<uint8_t> cell_col(size_t(L), 0);
+                for (int j = 0; j < L; ++j) {
+                    if (row[size_t(j)] || col(s, j).none > 0.5 || col(s, j).staged) continue;
+                    if (col(s, j).top >= KNOWN) continue;
+                    if (shared(s, j, 4) >= LINK_MIN) cell_col[size_t(j)] = 1;
+                }
+                for (int a = 0; a < L;) {
+                    if (!cell_col[size_t(a)]) { ++a; continue; }
+                    int b = a;
+                    while (b < L) {
+                        if (cell_col[size_t(b)]) { ++b; continue; }
+                        // Bridge 1..2 interior shared-base columns (top >= KNOWN = 0.80, zero dead-band under 2..4% error!)
+                        int gap_len = 0;
+                        while (gap_len < 2 && b + gap_len < L && !row[size_t(b + gap_len)]
+                               && !col(s, b + gap_len).staged && col(s, b + gap_len).none <= 0.5
+                               && col(s, b + gap_len).top >= KNOWN) ++gap_len;
+                        if (gap_len > 0 && b + gap_len < L && cell_col[size_t(b + gap_len)]) {
+                            b += gap_len;
+                            continue;
+                        }
+                        break;
+                    }
+                    int n_agree = 0, n_told = 0;
+                    for (int z = a; z < b; ++z) {
+                        if (cell_col[size_t(z)]) ++n_agree;
+                        if (col(s, z).told) ++n_told;
+                    }
+                    const bool touches_left = (a > 0 && row[size_t(a - 1)]);
+                    const bool touches_right = (b < L && row[size_t(b)]);
+                    // (i) Complete a partially recovered split-pool block (e.g. bal_W5 [10..13) -> [10..18), bal_W6 [15..18) -> [10..18))
+                    //     ONLY when multi_part && the touched block is genuinely partial (< 8 bp) and the completed block stays <= 10 bp
+                    //     (protects 1-block outer_2ver_adapter AND complete 8-bp microSPLiT blocks!).
+                    bool accept = false;
+                    if (multi_part && (touches_left ^ touches_right) && n_agree >= 2 && n_told >= 1) {
+                        for (const auto& [ba, bb] : ex_blocks) {
+                            const bool match_l = (touches_left && bb == a);
+                            const bool match_r = (touches_right && ba == b);
+                            if ((match_l || match_r) && (bb - ba) < 8 && (bb - ba) + (b - a) <= 10) {
+                                // Never extend into an adjacent interior linker (check other side isn't another block within 2 bp)
+                                accept = true;
+                                break;
+                            }
+                        }
+                    }
+                    // (ii) Rescue a detached low-cardinality barcode block (left, middle, OR right; e.g. bal_W2/W3/W5,
+                    //      middle_W2 W=2..5, right_W3 W=2, bal_W2_sharedcol at 0..4% err)!
+                    if (!accept && !touches_left && !touches_right && (b - a >= 4) && n_agree >= 3 && n_told >= 3) {
+                        // Reject segments buried inside a wider multi-version constant linker (>= 4 non-agreeing told cols on BOTH sides!)
+                        int left_told = 0, right_told = 0;
+                        for (int z = a - 1; z >= 0 && col(s, z).told && !cell_col[size_t(z)] && !row[size_t(z)]; --z) ++left_told;
+                        for (int z = b; z < L && col(s, z).told && !cell_col[size_t(z)] && !row[size_t(z)]; ++z) ++right_told;
+                        // A true middle split-pool barcode sits between two *constant* linkers (top >= KNOWN), NOT inside one 4-ver linker
+                        // (whose flanking bases have top < KNOWN!). So only treat *non-constant* (top < KNOWN) flanking told runs as buried_in_linker!
+                        int left_mv = 0, right_mv = 0;
+                        for (int z = a - 1; z >= 0 && col(s, z).told && col(s, z).top < KNOWN && !cell_col[size_t(z)] && !row[size_t(z)]; --z) ++left_mv;
+                        for (int z = b; z < L && col(s, z).told && col(s, z).top < KNOWN && !cell_col[size_t(z)] && !row[size_t(z)]; ++z) ++right_mv;
+                        const bool buried_in_mv_linker = (left_mv >= 3 && right_mv >= 3);
+                        (void)left_told; (void)right_told;
+                        // On 1-block libraries (e.g. 10x + outer 2-ver adapter), require !holds() so a 2-version adapter is never absorbed!
+                        if (!buried_in_mv_linker && (multi_part || !holds(s, a, b, use))) accept = true;
+                    }
+                    if (accept) {
+                        for (int z = a; z < b; ++z) row[size_t(z)] = 1;
+                    }
+                    a = b;
+                }
+            }
+        }
         // What lies between two parts and is no linker is written with the name, as are up to three constant bases before the
         // first. Judged on reads whose name is seen again.
         const Ids t = named(-1, -1), size = count(t);

@@ -115,7 +115,7 @@ inline PilotLayout read_pilot(const std::vector<std::vector<std::string>>& spots
         explicit TeamGuard(PacketTeam* t) : prev(layout::current_team()) { layout::current_team() = t; }
         ~TeamGuard() { layout::current_team() = prev; }
     } guard(&team);
-    const Layout r = read_library(S, length, cut);
+    Layout r = read_library(S, length, cut);
     o.insert = r.insert;
     o.spots = n;
     o.insert_len = r.insert < 0 ? 0 : length[size_t(r.insert)];
@@ -162,8 +162,25 @@ inline PilotLayout read_pilot(const std::vector<std::vector<std::string>>& spots
     for (int j = o.index.first; j < o.index.second; ++j) cls[size_t(j)] = 2;
     for (auto [a, b] : o.name)
         for (int j = a; j < b; ++j) cls[size_t(j)] = 1;
+    int raw_w = 0;
+    for (int s : order) raw_w += S[size_t(s)].L;
+    auto clamp_spans = [&](int lim) {
+        for (auto& p : o.name) {
+            p.first = std::max(0, std::min(p.first, lim));
+            p.second = std::max(p.first, std::min(p.second, lim));
+        }
+        o.name.erase(std::remove_if(o.name.begin(), o.name.end(), [](const auto& p) { return p.second <= p.first; }), o.name.end());
+        if (o.index.second > o.index.first) {
+            o.index.first = std::max(0, std::min(o.index.first, lim));
+            o.index.second = std::max(o.index.first, std::min(o.index.second, lim));
+            if (o.index.second <= o.index.first) o.index = {0, 0};
+        }
+    };
     const bool held = r.moved() || std::count(cls.begin(), cls.begin() + end, uint8_t(0)) > 0;
-    if (!held) return o;
+    if (!held) {
+        clamp_spans(raw_w);
+        return o;
+    }
     while (end < width && cls[size_t(end)] == 0) ++end;
     LinkedLayout::Frame f;
     f.parts = o.name;
@@ -210,13 +227,51 @@ inline PilotLayout read_pilot(const std::vector<std::vector<std::string>>& spots
             o.index = {l.ua, l.ub};
         }
     }
-    if (ok_fit) {
+    if (ok_fit && l.told >= HALF) {
         o.linked = l.dump();
         o.placed = l.told;
+        int max_jl = raw_w;
+        for (const auto& js : joined) max_jl = std::max(max_jl, int(js.size()));
+        clamp_spans(max_jl);
     } else if (r.moved()) {
-        o.name.clear();
-        o.tech.clear();
-    }  // nothing places the parts
+        // Phantom stagger produced an unplaced/degenerate linked fit (e.g. placed == 0.0 on 4dom_20x4):
+        // drop the invalid moved layout and fall back cleanly to unmoved fixed-position discovery!
+        Layout r0 = read_as(S, r.insert, /*in_step=*/true);
+        if (!r0.name.empty()) {
+            o.name.clear(); o.tech.clear(); o.index = {0, 0}; o.bases.clear(); o.linked.clear(); o.placed = 1.0;
+            o.insert = r0.insert; o.insert_len = r0.insert < 0 ? 0 : length[size_t(r0.insert)];
+            o.sure = r0.sure; o.cells = r0.cells; o.saved = r0.saved / LN2;
+            o.found = r0.found; o.in_place = r0.in_place; o.free = r0.free;
+            o.tags = r0.in_place > 0.5 && r0.free < TAG;
+            std::vector<int> ord0;
+            for (size_t s = 0; s < m; ++s)
+                if (int(s) == r0.index[0] || std::any_of(r0.name.begin(), r0.name.end(), [&](const auto& b) { return b[0] == int(s); }))
+                    ord0.push_back(int(s));
+            std::vector<int> at0(m, 0);
+            int w0 = 0;
+            for (int s : ord0) {
+                o.tech.push_back({s, s == ord0.back() ? 0 : S[size_t(s)].L});
+                at0[size_t(s)] = w0;
+                w0 += r0.reads[size_t(s)].L;
+                o.bases += r0.bases[size_t(s)];
+            }
+            for (int s : ord0)
+                for (const auto& b : r0.name)
+                    if (b[0] == s) {
+                        const std::pair<int, int> p{at0[size_t(s)] + b[1], at0[size_t(s)] + b[2]};
+                        if (!o.name.empty() && o.name.back().second == p.first) o.name.back().second = p.second;
+                        else o.name.push_back(p);
+                    }
+            if (r0.index[0] >= 0) o.index = {at0[size_t(r0.index[0])] + r0.index[1], at0[size_t(r0.index[0])] + r0.index[2]};
+            clamp_spans(w0);
+        } else {
+            o.name.clear();
+            o.tech.clear();
+            o.index = {0, 0};
+        }
+    } else {
+        clamp_spans(raw_w);
+    }
     return o;
 }
 

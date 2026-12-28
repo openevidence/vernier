@@ -167,10 +167,13 @@ def _deconvolve_barcodes_whitelist_free(
         return {c: c for c in cb_order}
 
     parent_set = set(parents)
-    parent_mols: dict[str, set[tuple[int, str]]] = {}
+    parent_mols: dict[str, set[tuple[tuple[int, ...], str]]] = {}
+    parent_gcnt: dict[str, Counter[tuple[int, ...]]] = {}
     if has_umi:
         for p in parents:
-            parent_mols[p] = {(g[0], u) for u, g, _, _, _ in cb_reads[p] if g and u}
+            mset = {(tuple(sorted(g)), u) for u, g, _, _, _ in cb_reads[p] if g and u}
+            parent_mols[p] = mset
+            parent_gcnt[p] = Counter(gk for gk, _ in mset)
 
     # Index parents for O(L) exact edit-distance-1 lookup:
     # - Substitution: masked 1-char wildcard `p[:i] + "*" + p[i+1:]`
@@ -186,10 +189,9 @@ def _deconvolve_barcodes_whitelist_free(
             for i in range(L):
                 del_index[p[:i] + p[i + 1 :]].append(p)
 
-    n_genes_est = max(100, len({g[0] for p in parents[:500] for _, g, _, _, _ in cb_reads[p] if g}))
-    umi_lens = [len(u) for p in parents[:200] for u, _, _, _, _ in cb_reads[p][:50] if u]
-    umi_len = Counter(umi_lens).most_common(1)[0][0] if umi_lens else 10
-    p_mol_bg = 1.0 / max(1e4, float(n_genes_est) * (4.0 ** max(6, umi_len)))
+    umi_sample = Counter(u for p in parents[:200] for u, _, _, _, _ in cb_reads[p][:50] if u)
+    m_eff_emp, _ = _renyi2_saturation_factor(umi_sample) if umi_sample else (4.0 ** 10, 1.0)
+    m_space = max(16.0, float(m_eff_emp))
 
     cb_map: dict[str, str] = {}
     for cb in cb_order:
@@ -227,15 +229,26 @@ def _deconvolve_barcodes_whitelist_free(
             cb_map[cb] = cb_map.get(best_parent, best_parent)
             continue
 
-        child_mols = {(g[0], u) for u, g, _, _, _ in recs if g and u}
+        child_mols = {(tuple(sorted(g)), u) for u, g, _, _, _ in recs if g and u}
         best_parent = cb
         best_lbf = 0.0
         for p in sorted(cands):
             n_p = len(cb_reads[p])
             pm = parent_mols[p]
+            pg = parent_gcnt[p]
             ov = len(child_mols & pm)
             if ov > 0:
-                lbf_mol = ov * math.log(1.0 / max(1e-12, p_mol_bg * max(1, len(pm)))) - (len(child_mols) - ov) * 1.5
+                n_tot_p = max(1, len(pm))
+                q_dup = min(0.95, max(0.05, 1.0 - math.exp(-float(n_p) / float(n_tot_p))))
+                lbf_mol = 0.0
+                for gk, u in child_mols:
+                    n_pg = pg.get(gk, 0)
+                    pr = max(1e-12, min(0.999, 1.0 - math.exp(-float(n_pg) / m_space))) if n_pg > 0 else (1.0 / max(1e6, m_space * float(max(1, len(pg)))))
+                    if (gk, u) in pm:
+                        q1 = q_dup + (1.0 - q_dup) * pr
+                        lbf_mol += math.log(q1 / pr)
+                    else:
+                        lbf_mol += math.log(1.0 - q_dup)
             else:
                 # Without shared molecules, require very strong abundance ratio so empty ambient droplets aren't falsely absorbed
                 lbf_mol = -4.0 if n_c == 1 else -15.0
@@ -365,6 +378,7 @@ def quantify_molecules(
     n_cells = len(cells)
 
     tot_r, tot_c, tot_v = [], [], []
+    presat_r, presat_c, presat_v = [], [], []
     spl_r, spl_c, spl_v = [], [], []
     uns_r, uns_c, uns_v = [], [], []
     amb_r, amb_c, amb_v = [], [], []
@@ -533,6 +547,8 @@ def quantify_molecules(
         g_tot = _project_layer(eq_tot)
         t_tot, _ = _squarem_per_cell_em_posterior(eq_tx)
 
+        for g, val in sorted(g_tot.items()):
+            presat_r.append(ci); presat_c.append(g); presat_v.append(val)
         if apply_renyi2_saturation and has_umi and m_eff > 100.0:
             for g in list(g_tot.keys()):
                 u_obs = g_tot[g]
@@ -558,8 +574,9 @@ def quantify_molecules(
             iso_r.append(ci); iso_c.append(ti); iso_v.append(val)
 
     X_tot = sp.csr_matrix((np.asarray(tot_v, dtype=np.float32), (tot_r, tot_c)), shape=(n_cells, n_genes))
+    X_tot_presat = sp.csr_matrix((np.asarray(presat_v, dtype=np.float32), (presat_r, presat_c)), shape=(n_cells, n_genes))
     from ._native_bridge import call_cells_dm_gtest_native
-    p_cell = call_cells_dm_gtest_native(X_tot, fdr_alpha=0.01, n_mc=2048, mc_seed=42, obs_names=cells)
+    p_cell = call_cells_dm_gtest_native(X_tot_presat, fdr_alpha=0.01, n_mc=2048, mc_seed=42, obs_names=cells)
     X_spl = sp.csr_matrix((np.asarray(spl_v, dtype=np.float32), (spl_r, spl_c)), shape=(n_cells, n_genes))
     X_uns = sp.csr_matrix((np.asarray(uns_v, dtype=np.float32), (uns_r, uns_c)), shape=(n_cells, n_genes))
     X_amb = sp.csr_matrix((np.asarray(amb_v, dtype=np.float32), (amb_r, amb_c)), shape=(n_cells, n_genes))
