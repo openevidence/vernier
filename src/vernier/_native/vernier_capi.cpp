@@ -605,6 +605,7 @@ static PilotCalibration run_pilot_calibration(
     const VernierIndex& idx,
     int8_t user_strand,
     int nt,
+    bool one_way = false,                                        // each read lies beside a barcode of its molecule, so all are read one way
     const std::function<std::vector<std::string>()>& more = {},  // further reads, looked at when the pilot does not settle the strand
     const VernierIndex::Projection* projection = nullptr
 ) {
@@ -669,13 +670,15 @@ static PilotCalibration run_pilot_calibration(
         const auto decide = [&](const std::vector<std::string>& reads) {
             struct Vote { uint32_t gene = 0; int8_t way = 0; bool intron = false; };
             std::vector<Vote> seen(reads.size());
-            #pragma omp parallel for num_threads(nt) schedule(dynamic, 16)
-            for (size_t i = 0; i < reads.size(); ++i) {
-                const AlignmentResult r = align_read_fast(reads[i], idx, cal.sm, 0, true, true, -1e18, false, projection);
-                if (!r.mapped || r.score < ka_floor + PilotCalibration::ALPHA_BITS || r.gene_hits.size() != 1) continue;
-                const int own = r.splice_strand != 0 ? r.splice_strand : idx.gtf.genes[r.gene_hits[0]].strand;
-                seen[i] = {r.gene_hits[0], static_cast<int8_t>(r.is_rc ? -own : own), r.splice_strand == 0 && r.splice_status == 1};
-            }
+            PacketTeam team(std::max(1, nt));
+            team.ranges(reads.size(), [&](size_t, size_t first, size_t last) {
+                for (size_t i = first; i < last; ++i) {
+                    const AlignmentResult r = align_read_fast(reads[i], idx, cal.sm, 0, true, true, -1e18, false, projection);
+                    if (!r.mapped || r.score < ka_floor + PilotCalibration::ALPHA_BITS || r.gene_hits.size() != 1) continue;
+                    const int own = r.splice_strand != 0 ? r.splice_strand : idx.gtf.genes[r.gene_hits[0]].strand;
+                    seen[i] = {r.gene_hits[0], static_cast<int8_t>(r.is_rc ? -own : own), r.splice_strand == 0 && r.splice_status == 1};
+                }
+            });
             std::array<std::unordered_map<uint32_t, std::array<int64_t, 2>>, 2> gene;     // exons, introns
             cal.strand_fwd_votes = cal.strand_rev_votes = cal.strand_intron_fwd_votes = cal.strand_intron_rev_votes = 0;
             for (const Vote& v : seen) if (v.way != 0) {
@@ -702,7 +705,7 @@ static PilotCalibration run_pilot_calibration(
             if (std::abs(z) < Z_ALPHA_1E3) return false;
             // Without a barcode beside them, some reads may be read one way and others either way. One strand is counted when most
             // are read one way: then the difference is more than half of the 1/2 that it is when all are.
-            if (std::abs(share[0] - (half ? 0.5 : share[1])) > 0.25) cal.inferred_strand = z > 0 ? 1 : -1;
+            if (one_way || std::abs(share[0] - (half ? 0.5 : share[1])) > 0.25) cal.inferred_strand = z > 0 ? 1 : -1;
             return true;
         };
         if (!decide(pilot_sorted) && more) decide(more());
@@ -1922,7 +1925,7 @@ const char* vernier_map_and_quantify_long(
         }
         std::vector<std::string> calibration_quals;
         auto pilot = mhp.extract(&calibration_quals);
-        PilotCalibration cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt);
+        PilotCalibration cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt, !is_ss3_se && cb_len > 0 && !anchor_seq.empty());
 
         double t0 = omp_get_wtime();
         uint64_t total_reads = 0, total_segs = 0, mapped_segs = 0, gene_assigned = 0, unanchored_reads = 0;
@@ -1953,11 +1956,11 @@ const char* vernier_map_and_quantify_long(
                     if (!r.gene_hits.empty()) {
                         gene_assigned++;
                         if (is_ss3_se && batch[i].is_internal) {
-                            internal_acc.add(batch[i].cb, "", r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
-                            if (compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
+                            internal_acc.add(batch[i].cb, "", r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence, r.genic_q8);
+                            if (compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence, r.genic_q8);
                         } else {
-                            mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
-                            if (is_ss3_se && compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence);
+                            mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence, r.genic_q8);
+                            if (is_ss3_se && compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8, batch[i].evidence, r.genic_q8);
                         }
                     }
                 }
@@ -2624,6 +2627,7 @@ const char* vernier_map_and_quantify_paired_ex(
             uint32_t g_off, g_len;
             uint32_t t_off, t_len;
             uint8_t status;
+            uint8_t genic_q8;
             float pep;
             uint16_t evidence;
         };
@@ -2672,7 +2676,7 @@ const char* vernier_map_and_quantify_paired_ex(
             schedule.build(mol_acc.spill_prefix, nt, 2 * BATCH);
             if (projection && !projection->build(nt)) projection.reset();
             // Fragments without a tag, in a library where others carry one, are read from either end.
-            cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt, [&] { return voters.take(); }, projection.get());
+            cal = run_pilot_calibration(pilot, idx, static_cast<int8_t>(protocol_strand), nt, !is_smartseq && !is_ss3, [&] { return voters.take(); }, projection.get());
             voters = SharedSample{};
             if (projection) projection->check();
             calibration_reads = pilot;
@@ -2759,6 +2763,7 @@ const char* vernier_map_and_quantify_paired_ex(
                         gl = 0;
                         if (r.mapped) {
                             o.status = r.splice_status;
+                            o.genic_q8 = r.genic_q8;
                             o.pep = static_cast<float>(r.pep);
                             gl = static_cast<uint32_t>(r.gene_hits.size());
                             if (r.gene_splice_mask.size() != gl) r.gene_splice_mask.assign(gl, static_cast<uint8_t>(1u << std::min<uint8_t>(2, r.splice_status)));
@@ -2819,7 +2824,7 @@ const char* vernier_map_and_quantify_paired_ex(
                             to = static_cast<uint32_t>(ar.t_buf.size());
                             ar.t_buf.insert(ar.t_buf.end(), txs, txs + tl);
                         } else tl = 0;
-                        ar.hits.push_back({static_cast<uint32_t>(i), cb_pk, umi_pk, go, gl, to, tl, o.status, o.pep, o.evidence});
+                        ar.hits.push_back({static_cast<uint32_t>(i), cb_pk, umi_pk, go, gl, to, tl, o.status, o.genic_q8, o.pep, o.evidence});
                     }
                 }
                 }
@@ -2847,11 +2852,11 @@ const char* vernier_map_and_quantify_paired_ex(
                         if (compute_isoforms && bh.t_len > 0) tmp_t.assign(ar.t_buf.begin() + bh.t_off, ar.t_buf.begin() + bh.t_off + bh.t_len);
                         else tmp_t.clear();
                         if (rec.is_internal) {
-                            internal_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
-                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
+                            internal_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence, bh.genic_q8);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence, bh.genic_q8);
                         } else {
-                            mol_acc.add(cb_s, umi_s, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
-                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence);
+                            mol_acc.add(cb_s, umi_s, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence, bh.genic_q8);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw, bh.evidence, bh.genic_q8);
                         }
                     }
                     ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
@@ -2880,7 +2885,7 @@ const char* vernier_map_and_quantify_paired_ex(
                     }
                     uint32_t gid = mol_acc.intern_gene_eq_raw(
                         ar.g_buf.data() + bh.g_off, bh.g_len, bh.status,
-                        ar.gm_buf.data() + bh.g_off, ar.gw_buf.data() + bh.g_off);
+                        ar.gm_buf.data() + bh.g_off, ar.gw_buf.data() + bh.g_off, bh.genic_q8);
                     uint32_t tid = (compute_isoforms && bh.t_len > 0)
                         ? mol_acc.intern_tx_eq_raw(ar.t_buf.data() + bh.t_off, bh.t_len) : UINT32_MAX;
                     uint32_t sh = mol_acc.shard_for(cb_pk);

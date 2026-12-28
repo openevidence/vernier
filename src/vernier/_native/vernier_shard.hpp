@@ -108,7 +108,8 @@ static constexpr uint64_t VERNIER_SHARD_TRAILER = 0x56524E534844454EULL; // "VRN
 static constexpr uint32_t SHARD_FLAG_IS_SS3 = 1u << 0;
 static constexpr uint32_t SHARD_FLAG_COMPUTE_ISOFORMS = 1u << 1;
 static constexpr uint32_t SHARD_FLAG_HAS_SPOT_RANGE = 1u << 2;
-static constexpr uint32_t SHARD_KNOWN_FLAGS = SHARD_FLAG_IS_SS3 | SHARD_FLAG_COMPUTE_ISOFORMS | SHARD_FLAG_HAS_SPOT_RANGE;
+static constexpr uint32_t SHARD_FLAG_HAS_GENIC_Q8 = 1u << 3;
+static constexpr uint32_t SHARD_KNOWN_FLAGS = SHARD_FLAG_IS_SS3 | SHARD_FLAG_COMPUTE_ISOFORMS | SHARD_FLAG_HAS_SPOT_RANGE | SHARD_FLAG_HAS_GENIC_Q8;
 
 struct ShardHeaderMeta {
     uint32_t version = VERNIER_SHARD_VERSION;
@@ -217,6 +218,7 @@ static inline uint64_t write_accumulator(FILE* fp, MolAccumulator& acc, const st
         uint32_t wl = static_cast<uint32_t>(gm.weights.size());
         wr_pod(fp, wl, path, hasher);
         if (wl > 0) wr_exact(fp, gm.weights.data(), wl, path, hasher);
+        wr_pod(fp, gm.genic_q8, path, hasher);
     }
 
     uint64_t n_teq = static_cast<uint64_t>(acc.tx_eq_pool.size());
@@ -264,7 +266,8 @@ static inline uint64_t stream_merge_accumulator(
     const std::string& path,
     uint32_t expected_n_genes,
     uint32_t expected_n_txs,
-    Sha256* hasher
+    Sha256* hasher,
+    bool has_genic_q8 = false
 ) {
     for (int b = 0; b < 4; ++b) dst.umi_base_cnt[b] += rd_pod<uint64_t>(fp, path, hasher);
     dst.umi_len_sum += rd_pod<uint64_t>(fp, path, hasher);
@@ -317,10 +320,12 @@ static inline uint64_t stream_merge_accumulator(
         }
         gw.resize(wl);
         if (wl > 0) rd_exact(fp, gw.data(), wl, path, hasher);
+        uint8_t gq8 = has_genic_q8 ? rd_pod<uint8_t>(fp, path, hasher) : uint8_t(255);
         geq_remap[static_cast<size_t>(i)] = dst.intern_gene_eq(
             gv, 0,
             gm.empty() ? nullptr : &gm,
-            gw.empty() ? nullptr : &gw
+            gw.empty() ? nullptr : &gw,
+            gq8
         );
     }
 
@@ -394,7 +399,8 @@ static inline uint64_t stream_merge_accumulator(
 static inline void write_shard_header(FILE* fp, const ShardHeaderMeta& meta, const std::string& path, Sha256* hasher) {
     wr_exact(fp, VERNIER_SHARD_MAGIC, 8, path, hasher);
     wr_pod(fp, meta.version, path, hasher);
-    wr_pod(fp, meta.flags, path, hasher);
+    const uint32_t eff_flags = meta.flags | SHARD_FLAG_HAS_GENIC_Q8;
+    wr_pod(fp, eff_flags, path, hasher);
     wr_str(fp, meta.index_sha256, path, hasher);
     wr_pod(fp, meta.n_genes, path, hasher);
     wr_pod(fp, meta.n_txs, path, hasher);
@@ -615,16 +621,17 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
         if (!fg.fp) throw std::runtime_error("Cannot reopen VERNIER shard: " + ent.path);
         Sha256 full_hasher;
         (void)detail::read_shard_header(fg.fp, ent.path, &full_hasher);
+        const bool has_gq8 = (ent.meta.flags & SHARD_FLAG_HAS_GENIC_Q8) != 0;
         uint64_t tot_read = detail::stream_merge_accumulator(
-            fg.fp, mol_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher
+            fg.fp, mol_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8
         );
         if (ent.meta.flags & SHARD_FLAG_IS_SS3) {
             tot_read += detail::stream_merge_accumulator(
-                fg.fp, internal_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher
+                fg.fp, internal_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8
             );
             if (ent.meta.flags & SHARD_FLAG_COMPUTE_ISOFORMS) {
                 tot_read += detail::stream_merge_accumulator(
-                    fg.fp, full_iso_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher
+                    fg.fp, full_iso_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8
                 );
             }
         }

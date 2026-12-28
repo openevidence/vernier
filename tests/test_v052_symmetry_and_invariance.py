@@ -347,8 +347,8 @@ def test_v052_uniform_q3_fifo_matches_regular_file(tmp_path):
     assert float(ad_reg.X.sum()) == float(ad_fifo.X.sum()) and float(ad_reg.X.sum()) > 150.0
 
 
-def test_v052_partial_strand_stays_unstranded_while_exonic_calls_stranded(tmp_path):
-    """Libraries with 30% antisense (70% sense) must stay unstranded (0) with no gene loss, while 90% exonic + 60% intronic calls forward (+1)."""
+def test_v052_a_library_with_a_barcode_is_stranded_even_with_a_third_of_its_reads_the_other_way(tmp_path):
+    """Each read lies beside the barcode of its molecule, so 30% antisense is noise and not another protocol: forward (+1)."""
     rng = random.Random(2026061)
     seq = "".join(rng.choices("ACGT", k=20000))
     fa = tmp_path / "s.fa"; gtf = tmp_path / "s.gtf"
@@ -370,7 +370,7 @@ def test_v052_partial_strand_stays_unstranded_while_exonic_calls_stranded(tmp_pa
             cdna = seq[pos:pos+90] if (i % 10) < 7 else _rc(seq[pos:pos+90])
             f1.write(f"@a{i}\n{cb}{umi}\n+\n{'I'*26}\n"); f2.write(f"@a{i}\n{cdna}\n+\n{'I'*90}\n")
     ada = v.map_and_quantify([str(r1a), str(r2a)], chemistry=chem)
-    assert ada.uns["vernier_mapping_stats"]["inferred_strand"] == 0, ada.uns["vernier_mapping_stats"]
+    assert ada.uns["vernier_mapping_stats"]["inferred_strand"] == 1, ada.uns["vernier_mapping_stats"]
 
     r1b, r2b = tmp_path / "b1.fq", tmp_path / "b2.fq"
     with open(r1b, "w") as f1, open(r2b, "w") as f2:

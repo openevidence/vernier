@@ -38,7 +38,7 @@ private:
         Payload data{};
     };
     static_assert(sizeof(Slot) == line);
-    static constexpr size_t header = 4 + sizeof(float);      // length, strand, flags, gene count, PEP
+    static constexpr size_t header = 5 + sizeof(float);      // length, strand, flags, gene count, PEP, genic_q8
     static constexpr size_t gene_bytes = sizeof(uint32_t) + 2;  // id, splice mask, weight
     static constexpr uint8_t mapped = 1, quality = 2, replay = 4;
     static constexpr unsigned status_shift = 3;
@@ -48,7 +48,7 @@ public:
     static constexpr size_t max_genes = (sizeof(Payload) - header) / gene_bytes;
     struct Result {
         float pep = 1.0f;
-        uint8_t mapped = 0, status = 2, n_genes = 0;
+        uint8_t mapped = 0, status = 2, n_genes = 0, genic_q8 = 255;
         uint32_t genes[max_genes]{};
         uint8_t mask[max_genes]{}, weight[max_genes]{};
         uint16_t evidence = SourceTest::Evidence{}.bits();
@@ -84,6 +84,7 @@ public:
         else std::memcpy(&out.evidence, buf.data() + header, sizeof(out.evidence));
         out.mapped = flags & mapped; out.status = flags >> status_shift; out.n_genes = genes;
         std::memcpy(&out.pep, buf.data() + 4, sizeof(out.pep));
+        out.genic_q8 = buf[8];
         std::memcpy(out.genes, p, genes * sizeof(uint32_t)); p += genes * sizeof(uint32_t);
         std::memcpy(out.mask, p, genes); std::memcpy(out.weight, p + genes, genes);
         return true;
@@ -100,6 +101,7 @@ public:
         buf[2] = uint8_t((r.status << status_shift) | (state ? replay : 0) | (has_qual ? quality : 0) | r.mapped);
         buf[3] = r.n_genes;
         std::memcpy(buf.data() + 4, &r.pep, sizeof(r.pep));
+        buf[8] = r.genic_q8;
         if (!state) std::memcpy(buf.data() + header, &r.evidence, sizeof(r.evidence));
         auto* p = buf.data() + offset;
         std::memcpy(p, r.genes, r.n_genes * sizeof(uint32_t)); p += r.n_genes * sizeof(uint32_t);

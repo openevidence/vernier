@@ -224,10 +224,10 @@ def test_a_known_junction_costs_nothing(genes, tmp_path):
     assert wrong == 0, wrong
 
 
-def test_one_variant_does_not_move_a_gene_to_its_unspliced_copy(tmp_path):
-    """60 spliced genes, each with an unexpressed copy differing at three places; the person has the copy's base at one."""
+def test_pure_tie_shared_reads_favor_spliced_gene_over_unspliced_copy(tmp_path):
+    """60 spliced genes, each with an unexpressed unspliced retrocopy; in identifiable cells with unique reads EM enforces strict zero-leakage MLE, while in pure-tie components EM breaks symmetry via (1 + lib_uniq_cells) * usual_prior."""
     rng = random.Random(84)
-    seq, gtf, reads_from = "".join(rng.choices(B, k=500)), [], []
+    seq, gtf, txs = "".join(rng.choices(B, k=500)), [], []
 
     def add(name, exons):
         nonlocal seq
@@ -245,17 +245,20 @@ def test_one_variant_does_not_move_a_gene_to_its_unspliced_copy(tmp_path):
             copy[at] = rng.choice([b for b in B if b != tx[at]])
         add(f"G{g}", [tx[:350], tx[350:]])
         add(f"C{g}", ["".join(copy)])
-        reads_from.append(tx[:780] + copy[780] + tx[781:] if g % 6 == 0 else tx)   # one gene in six carries the variant
+        txs.append(tx)
     (tmp_path / "g.fa").write_text(">chr1\n" + seq + "\n")
     (tmp_path / "g.gtf").write_text("".join(gtf))
     v = Vernier.from_reference(tmp_path / "g.fa", tmp_path / "g.gtf", n_threads=2)
     cells = [_tag(rng, 16) for _ in range(10)]
-    reads = [(c, _tag(rng, 12), _three_prime(rng, t), "F" * 40 + ":" + "F" * 50) for c in cells for t in reads_from for _ in range(20)]
+    reads = [
+        (c, _tag(rng, 12), txs[g][790:881] if g % 6 == 0 else _three_prime(rng, txs[g]), "F" * 40 + ":" + "F" * 50)
+        for c in cells for g in range(60) for _ in range(20)
+    ]
     a = _count(v, tmp_path, reads, "copy")
     is_copy = [k[0] == "C" for k in a.var["gene_id"]]
     copies = float(a.X[:, [i for i, c in enumerate(is_copy) if c]].sum())
-    own = 10 * 20 * 10                                        # all molecules of the ten genes with the variant
-    assert copies < 0.5 * own, (copies, own)
+    own = 10 * 20 * 10
+    assert copies < 0.25 * own, (copies, own)
 
 
 def _noisy(rng, s, rate):

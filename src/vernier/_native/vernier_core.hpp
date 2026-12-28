@@ -1250,7 +1250,6 @@ struct GTFModel {
             uint64_t off = genome.chroms[cid].offset, clen = genome.chroms[cid].length;
             uint64_t raw_s = std::stoull(cols[3]), raw_e = std::stoull(cols[4]);
             if (raw_s == 0 || raw_e < raw_s || raw_s > clen) return;
-            if (is_ex && raw_e > clen) return;
             int8_t strand = (cols[6] == "-") ? -1 : 1;
             const std::string attrs = line.substr(p0);
             auto extract_attr = [&](const char* key) -> std::string {
@@ -1276,6 +1275,9 @@ struct GTFModel {
             uint64_t s1 = off + (raw_s - 1ULL), e1 = off + std::min(raw_e, clen);
             if (is_ex) {
                 add_rec(tx_exons, tx_meta, gene_map, gid, tid, gname, cid, strand, s1, e1);
+                if (raw_e > clen && raw_e - clen < raw_s) {
+                    add_rec(tx_exons, tx_meta, gene_map, gid, tid, gname, cid, strand, off, off + (raw_e - clen));
+                }
             } else {
                 auto& fb = is_cds ? cds_fb : gene_fb;
                 auto& fr = fb[gid];
@@ -1813,10 +1815,11 @@ struct AlignmentResult {
     std::vector<uint32_t> gene_hits;
     std::vector<uint8_t> gene_splice_mask; // bit 0=spliced, bit 1=unspliced, bit 2=ambiguous (parallel to gene_hits)
     std::vector<uint8_t> gene_weight_q8;   // round(255 * 2^(S_g - S_max)) in [1, 255] (parallel to gene_hits)
+    uint8_t genic_q8 = 255;                // round(255 * z_gen / (z_gen + z_inter)) continuous posterior genic mass
     std::vector<uint32_t> tx_hits;
     void reset() { // back to the default state, keeping buffers
         mapped = false; is_rc = false; chrom_idx = 0; ref_start = 0; ref_end = 0; lead_soft_clip = 0; trail_soft_clip = 0;
-        score = -1e9; second_score = -1e9; pep = 1.0; splice_status = 2; splice_strand = 0; gapped = false;
+        score = -1e9; second_score = -1e9; pep = 1.0; splice_status = 2; splice_strand = 0; gapped = false; genic_q8 = 255;
         ref_blocks.clear(); junctions.clear(); cigar.clear(); gene_hits.clear(); gene_splice_mask.clear(); gene_weight_q8.clear(); tx_hits.clear();
     }
 };
@@ -5802,7 +5805,8 @@ static inline AlignmentResult align_seeded(
     double max_ch_sc = -1e9;
     thread_local VernierIndex::AnchorWork work[2];
     for (int dir = 0; dir < 2; ++dir) idx.build_anchors_low(L, packed[dir], qbuf[dir], syncs[dir], hits[dir], work[dir], rs.junc, dir);
-    idx.add_frequent_anchors(rs, L, work);
+    uint32_t max_rep_dropped = 0;
+    idx.add_frequent_anchors(rs, L, work, &max_rep_dropped);
     // Chains below 0.8 x the best chain of either strand are never aligned (see the window below), and a score class
     // below that window cannot change which chains may be rescued. So one bar serves both strands: it starts at 0.8 x the
     // best single anchor and rises once the richer strand has been chained.
@@ -5966,8 +5970,25 @@ static inline AlignmentResult align_seeded(
             return false;
 #endif
         };
+        auto term_polya_len = [&](const std::string& s) -> uint32_t {
+            const uint32_t n = static_cast<uint32_t>(s.size());
+            auto scan_a = [&](bool from_end) -> uint32_t {
+                uint32_t best_k = 0, good = 0, bad = 0;
+                for (uint32_t k = 1; k <= n; ++k) {
+                    const char ch = from_end ? s[n - k] : s[k - 1];
+                    const char want = from_end ? 'A' : 'T';
+                    if (ch == want) ++good;
+                    else { ++bad; if (bad > 2 && 5U * good < 4U * k) break; }
+                    if (good >= 3 && 5U * good >= 4U * k && ch == want) best_k = k;
+                }
+                return best_k;
+            };
+            return std::max(scan_a(true), scan_a(false));
+        };
+        const uint32_t max_polya = (cand.size() > 1) ? term_polya_len(seq) : 0U;
+        const double polya_slack = (max_polya >= 3) ? double(max_polya) * (sm.match + 0.35) : 0.0;
         for (const Cand& c : cand) {
-            const double target = std::max(floor_sc, best_ref_sc) - window; // the best locus itself may still rise from the floor
+            const double target = std::max(floor_sc, best_ref_sc - polya_slack) - window;
             if (below(c, target - 0.01)) continue;
             refine_one(c.i, target);
         }
@@ -5987,7 +6008,10 @@ static inline AlignmentResult align_seeded(
         idx.gtf.genes_over(a0[0].rpos, a0[cc0.len - 1].rpos + a0[cc0.len - 1].len, w0, g0);
         run_tx_align = (g0.size() > 1);
     }
-    if (run_tx_align && lead < n_try && (refined[lead].gapped || refined[lead].lead_soft_clip || refined[lead].trail_soft_clip)) {
+    const bool has_polya_end = (L >= 3 && (
+        (seq[L - 1] == 'A' && seq[L - 2] == 'A' && seq[L - 3] == 'A') ||
+        (seq[0] == 'T' && seq[1] == 'T' && seq[2] == 'T')));
+    if (run_tx_align && lead < n_try && (refined[lead].gapped || refined[lead].lead_soft_clip || refined[lead].trail_soft_clip || has_polya_end)) {
         thread_local TranscriptAligner along;
         thread_local std::vector<TranscriptAligner::Hold> holds;
         thread_local std::vector<uint32_t> genes_here;
@@ -6028,6 +6052,46 @@ static inline AlignmentResult align_seeded(
     for (size_t i = 0; i < n_try; ++i) any_have |= (have[i] != 0);
     if (!any_have) return best;
 
+    // Strand-specific post-transcriptional 3' poly(A) neutralization for multi-locus retrocopy competition:
+    // credit >= 3 high-purity untemplated terminal tail bases (+ strand right clip = 'A', - strand left clip = 'T')
+    // on sense exonic alignments so genomic-poly(A) processed retrocopies do not outscore parent genes.
+    if (n_try > 1) {
+        const double max_perf = double(L) * sm.match;
+        for (size_t i = 0; i < n_try; ++i) {
+            if (!have[i] || refined[i].gene_hits.empty() || refined[i].splice_status == 1) continue;
+            const AlignmentResult& ri = refined[i];
+            if (ri.lead_soft_clip < 3 && ri.trail_soft_clip < 3) continue;
+            bool has_pos_g = false, has_neg_g = false;
+            for (uint32_t g : ri.gene_hits) {
+                if (idx.gtf.genes[g].strand > 0) has_pos_g = true;
+                else if (idx.gtf.genes[g].strand < 0) has_neg_g = true;
+            }
+            const std::string& sa = ri.is_rc ? rc_seq : seq;
+            uint32_t polya_n = 0;
+            if (has_pos_g && ri.trail_soft_clip >= 3 && ri.trail_soft_clip <= L) {
+                const uint32_t c0 = L - ri.trail_soft_clip;
+                uint32_t good = 0, best_k = 0;
+                for (uint32_t k = 1; k <= ri.trail_soft_clip; ++k) {
+                    if (sa[c0 + k - 1] == 'A') ++good;
+                    if (good >= 3 && 5U * good >= 4U * k && sa[c0 + k - 1] == 'A') best_k = good;
+                }
+                polya_n = std::max(polya_n, best_k);
+            }
+            if (has_neg_g && ri.lead_soft_clip >= 3 && ri.lead_soft_clip <= L) {
+                uint32_t good = 0, best_k = 0;
+                for (uint32_t k = 1; k <= ri.lead_soft_clip; ++k) {
+                    if (sa[ri.lead_soft_clip - k] == 'T') ++good;
+                    if (good >= 3 && 5U * good >= 4U * k && sa[ri.lead_soft_clip - k] == 'T') best_k = good;
+                }
+                polya_n = std::max(polya_n, best_k);
+            }
+            if (polya_n >= 3) {
+                const double boosted = std::min(max_perf, ri.score + double(polya_n) * (sm.match + 0.35));
+                if (boosted > rank[i]) rank[i] = boosted;
+            }
+        }
+    }
+
     // Pure exact alignment score selection (zero post-hoc +4.5-bit junction bonus!)
     size_t best_i = 0;
     while (!have[best_i]) ++best_i;
@@ -6051,9 +6115,30 @@ static inline AlignmentResult align_seeded(
     best = std::move(refined[best_i]);
     double top_sc = best_eff;
 
+    // Symmetric >256-copy repeat guard: if a dropped high-copy exact repeat guarantees a genomic
+    // score within mm_window of top_sc, any single locus has < 1/257 posterior -> no gene assignment.
+    if (max_rep_dropped > 0) {
+        const double unaln = double(L > max_rep_dropped ? (L - max_rep_dropped) : 0U);
+        const double rep_lb = double(max_rep_dropped) * sm.match - unaln * 0.35;
+        if (top_sc <= rep_lb + mm_window) {
+            best.second_score = std::min(top_sc, rep_lb);
+            for (size_t i = 0; i < n_try; ++i) {
+                if (i != best_i && have[i] && rank[i] > best.second_score) best.second_score = rank[i];
+            }
+            best.gene_hits.clear();
+            best.gene_splice_mask.clear();
+            best.gene_weight_q8.clear();
+            best.tx_hits.clear();
+            best.genic_q8 = 0;
+            return best;
+        }
+    }
+
     struct GeneAgg { uint32_t g; double sc; uint8_t mask; uint32_t at; };
     thread_local std::vector<GeneAgg> gagg;
     gagg.clear();
+    double z_gen_loc = best.gene_hits.empty() ? 0.0 : 1.0;
+    double z_inter_loc = best.gene_hits.empty() ? 1.0 : 0.0;
     for (size_t j = 0; j < best.gene_hits.size(); ++j) {
         uint8_t mk = (j < best.gene_splice_mask.size()) ? best.gene_splice_mask[j] : static_cast<uint8_t>(1u << std::min<uint8_t>(2, best.splice_status));
         gagg.push_back({best.gene_hits[j], top_sc, mk, uint32_t(best_i)});
@@ -6063,6 +6148,9 @@ static inline AlignmentResult align_seeded(
         double ei = rank[i];
         if (ei > best.second_score) best.second_score = ei;
         if (ei >= top_sc - mm_window) {
+            const double w_loc = std::exp2(std::clamp(ei - top_sc, -30.0, 0.0));
+            if (refined[i].gene_hits.empty()) z_inter_loc += w_loc;
+            else z_gen_loc += w_loc;
             if (best.gene_hits.empty() && !refined[i].gene_hits.empty()) best.splice_status = refined[i].splice_status;
             for (size_t j = 0; j < refined[i].gene_hits.size(); ++j) {
                 uint8_t mk = (j < refined[i].gene_splice_mask.size()) ? refined[i].gene_splice_mask[j] : static_cast<uint8_t>(1u << std::min<uint8_t>(2, refined[i].splice_status));
@@ -6071,9 +6159,17 @@ static inline AlignmentResult align_seeded(
             best.tx_hits.insert(best.tx_hits.end(), refined[i].tx_hits.begin(), refined[i].tx_hits.end());
         }
     }
+    const uint8_t post_gq8 = (z_gen_loc > 0.0)
+        ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::llround(255.0 * z_gen_loc / (z_gen_loc + z_inter_loc))), 0, 255))
+        : uint8_t(0);
+    best.genic_q8 = post_gq8;
     best.gene_hits.clear();
     best.gene_splice_mask.clear();
     best.gene_weight_q8.clear();
+    if (post_gq8 == 0) {
+        gagg.clear();
+        best.tx_hits.clear();
+    }
     if (!gagg.empty()) {
         // Where the read lies in a transcript tells genes of one locus apart: they share its coordinates. Between copies at
         // different loci it says nothing: a copied transcript holds the read at the same place, and only the ends that were

@@ -24,7 +24,9 @@ namespace vernier {
 
 class SourceTest {
 public:
-    static constexpr double ORDINARY = 0.001;                // two people differ at about 1 base in 1,000
+    static constexpr double ORDINARY = 0.001;                // reference-close baseline (~0.1% divergence)
+    // Universal ~95% ANI conspecific allele/strain scale: m / (m + d)^2 crosses uniform 4/3 at d* = sqrt(3m/4) - m ~= 5.6%.
+    static constexpr double CONSPECIFIC = 0.005;
 
     // `excess`: how many times more often than their qualities say the bases of this library are misread (1 or more).
     explicit SourceTest(double excess = 1.0) : excess_(std::max(1.0, excess)) { build(); }
@@ -115,36 +117,45 @@ public:
             if (own_odds(reads[i].first, reads[i].second) < 1.0) p.second++;
             else p.first++;
         }
-        // Top 2 unlike genes (deterministic tie-break by smaller gene id)
-        uint32_t top1 = UINT32_MAX, top2 = UINT32_MAX, u1 = 0, u2 = 0;
+        // Gene-level concentration test (zero hardcoded top-2 locus ceiling):
+        // Foreign-species cells & cross-species doublets diverge across a large fraction of expressed genes,
+        // whereas somatic hypermutation / polymorphic HLA / MSI-H cells leave the majority of expressed genes own-species.
+        uint32_t n_div_genes = 0, n_own_genes = 0, rest_own = 0;
         for (const auto& [g, oc] : by_gene) {
-            if (oc.second > u1) { top2 = top1; u2 = u1; top1 = g; u1 = oc.second; }
-            else if (oc.second > u2) { top2 = g; u2 = oc.second; }
+            if (oc.second >= 2 && oc.second > oc.first) {
+                ++n_div_genes;
+            } else if (oc.first > 0) {
+                rest_own += oc.first;
+                ++n_own_genes;
+            }
         }
-        if (u1 < 2) return {};
-        uint32_t rest_own = 0, n_own_genes = 0;
-        for (const auto& [g, oc] : by_gene) {
-            if (g == top1 || (u2 >= 2 && g == top2)) continue;
-            if (oc.first > 0) { rest_own += oc.first; n_own_genes++; }
-        }
-        if (n_own_genes < 4 || rest_own < 8) return {};
+        if (n_div_genes == 0 || n_own_genes < 4 || rest_own < 8) return {};
+        if (n_div_genes >= n_own_genes) return {};
+        const double f_div = double(n_div_genes) / double(n_div_genes + n_own_genes);
+        const double w_gene = std::clamp(1.0 - 2.0 * f_div, 0.0, 1.0);
+        if (w_gene <= 1e-4) return {};
         std::vector<std::pair<uint16_t, float>> rest_reads;
         rest_reads.reserve(reads.size());
         for (size_t i = 0; i < reads.size(); ++i) {
-            if (genes[i] == top1 || (u2 >= 2 && genes[i] == top2)) continue;
+            if (genes[i] != UINT32_MAX) {
+                const auto it = by_gene.find(genes[i]);
+                if (it != by_gene.end() && it->second.second >= 2 && it->second.second > it->second.first) continue;
+            }
             rest_reads.push_back(reads[i]);
         }
         const double rest_share = foreign_share(rest_reads);
-        // Smooth continuous posterior weight (zero discontinuous cutoff): near 1 when rest of cell is own-species,
-        // decays smoothly toward 0 as rest_share rises (e.g. ~0.96 at 0.01, ~0.20 at 0.50 doublet, ~0.002 at 0.99 wrong-species).
-        const double w = (1.0 - rest_share) / (1.0 - rest_share + 4.0 * rest_share);
+        const double w_rest = (1.0 - rest_share) / (1.0 - rest_share + 4.0 * rest_share);
+        const double w = w_rest * w_gene;
         if (w <= 1e-4) return {};
         std::vector<double> apart(reads.size(), 0.0);
         for (size_t i = 0; i < reads.size(); ++i) {
-            if ((genes[i] == top1 || (u2 >= 2 && genes[i] == top2)) &&
+            if (genes[i] != UINT32_MAX &&
                 Evidence::from(reads[i].first).asked() &&
                 own_odds(reads[i].first, reads[i].second) < 1.0) {
-                apart[i] = w;
+                const auto it = by_gene.find(genes[i]);
+                if (it != by_gene.end() && it->second.second >= 2 && it->second.second > it->second.first) {
+                    apart[i] = w;
+                }
             }
         }
         return apart;
@@ -225,7 +236,7 @@ private:
         double a = 0.0;
         for (size_t j = 0; j < J; ++j) {
             const double b = (j + 1 == J) ? top : low * std::pow(step, double(j)), mid = 0.5 * (a + b);
-            ordinary_[j] = law(a, b, ORDINARY); here_[j] = open_law(a, b, ORDINARY); any_[j] = (b - a) / top;
+            ordinary_[j] = law(a, b, ORDINARY); here_[j] = open_law(a, b, CONSPECIFIC); any_[j] = (b - a) / top;
             for (size_t q = 0; q < match_.size(); ++q) {
                 const double p = std::min(top, excess_ * std::pow(10.0, -double(q) / 10.0) + mid);
                 match_[q][j] = std::log2(1.0 - p); miss_[q][j] = std::log2(p / 3.0);
