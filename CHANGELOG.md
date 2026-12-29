@@ -321,3 +321,9 @@ Measured on v0.4.0.
 - **Cell calling:** the Zipf knee caller uses total UMI counts only, so two real populations about 10× apart in depth can be split by the single knee; all unfiltered droplets stay in `adata` for expression-based callers such as Meniscus.
 - **GPU:** `VernierGPUAccelerator` accelerates batch open-syncmer lookup on 32-bit (≤ 4.29 Gbp) indexes with bit-exact parity, but is not wired into chaining or alignment. On the 156 Mbp test genome an H100 runs at 0.87× of a 32-core CPU (30.1M vs 34.6M lookups/s).
 - **macOS and huge genomes:** macOS wheels are single-threaded (no external `libomp`); Linux wheels and OpenMP source builds are multi-core. 64-bit coordinates support genomes above 4.29 Gbp, while 32-bit posting offsets cap stored postings at 2³² (~30 Gbp).
+
+## Audited Internal Constants Archive (v0.9.14)
+
+Fixed internal constants table below and in `CHANGELOG.md`.
+- **Empty gel-bead shoulders in high-ambient libraries:** When 1-UMI ghosts outnumber physical droplets and empty gel beads form a 100–499 UMI plateau, 0.6.x can over-call them (e.g. `SRR24710742` / GEO `GSM7417410`: 74,186 vs 12,672 author cells, Jaccard 0.171). All droplets stay in the unfiltered matrix for the upcoming cell-caller rebuild.
+- **File-wide dead interior UMI recovery scope:** Masking a file-wide zero-ACGT interior UMI cycle (at least 4 live cycles) applies to seekable FASTQ and `.sra` files; `umi_dead_mask` is saved in shard layout metadata so `merge` refuses mixed clean/dead shards while matching dead-cycle shards merge cleanly. Pipes/FIFOs and stray-ACGT cycles stay unmasked.
