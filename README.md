@@ -23,10 +23,6 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 * **C:** Per-cell total UMI counts closely track STARsolo across all seven public protocols (Pearson r = 0.994 to 0.9995; mean 0.998). Called-cell overlap ranges from 0.98 on 10x v2 to 0.21 on Drop-seq (mean 0.704), where compositional cell calling differs most from depth thresholds.
 * **D:** VERNIER calls zero false cells across 10 of 11 negative controls, and 0 of 429,639 barcodes change call across five random seeds. The one plotted exception is a matrix with no empty droplets at all (250 barcodes sharing one expression profile from 80 to 4,200 UMIs), where every barcode is called as a cell.
 
-![Blind chemistry detection, joint molecule counting, and barcode error modeling](figures/fig2_blind_chemistry_and_quantification.png)
-
-*VERNIER recovers the exact barcode and UMI layout across 15 simulated and real protocols (10x 3' and 5', Drop-seq, split-pool, inDrop, Smart-seq2, Nanopore, and PacBio) without flags or whitelists, and it resolves multi-mapping molecules and barcode errors jointly.*
-
 ## Install
 
 ```bash
@@ -38,14 +34,14 @@ Prebuilt wheels are published for Linux (`x86_64` and `aarch64`) and macOS (`x86
 ## Quick start
 
 ```python
-import vernier
+from vernier import Vernier
 from meniscus import Meniscus
 
-# Build (or load with vernier.Vernier.load_index) a whole-genome index
-v = vernier.Vernier("genome.fa", "genes.gtf").build_index("genome.vidx")
+# Build (or load with Vernier.load_index) a whole-genome index
+v = Vernier.from_reference("genome.fa", "genes.gtf", n_threads=16, save_index_path="genome.vidx")
 
 # Detect chemistry, align reads across splice junctions, and quantify molecules
-adata = v.run(["sample_R1.fastq.gz"], ["sample_R2.fastq.gz"], threads=16)
+adata = v.map_and_quantify(["sample_R1.fastq.gz", "sample_R2.fastq.gz"])
 
 # Optional: hand the unfiltered matrix straight to Meniscus for ambient cleanup
 adata = Meniscus().fit_transform(adata)
@@ -55,16 +51,16 @@ From the command line:
 
 ```bash
 # Build a genome index once
-vernier index -g genome.fa -a genes.gtf -o genome.vidx -t 16
+vernier index --fasta genome.fa --gtf genes.gtf -o genome.vidx -t 16
 
 # Map reads with automatic chemistry detection (outputs .h5ad or .pbx)
-vernier map -x genome.vidx -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -o counts.h5ad -t 16
+vernier map --index genome.vidx -o counts.h5ad -t 16 sample_R1.fastq.gz sample_R2.fastq.gz
 
 # Re-call cells on an existing unfiltered .h5ad or .pbx matrix without remapping
 vernier call-cells counts.h5ad -o called.h5ad
 
 # Stream-check a FASTQ or .sra file before mapping
-vernier probe -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz
+vernier probe sample_R1.fastq.gz sample_R2.fastq.gz
 ```
 
 ## How it works
