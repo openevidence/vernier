@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "0.9.12"
+__version__ = "0.9.14"
 
 _LAZY_EXPORTS = {
     "ChemistrySpec": (".chemistry", "ChemistrySpec"),
@@ -17,6 +17,13 @@ _LAZY_EXPORTS = {
     "probe": ("._probe", "probe"),
     "NativeIndex": ("._native_bridge", "NativeIndex"),
     "quantify_molecules": (".quantify", "quantify_molecules"),
+    "call_cells": (".quantify", "call_cells"),
+    "read_pbx": ("._pbx", "read_pbx"),
+    "load_pbx": ("._pbx", "load_pbx"),
+    "write_pbx": ("._pbx", "write_pbx"),
+    "is_pbx_source": ("._pbx", "is_pbx_source"),
+    "PbxReader": ("._pbx", "PbxReader"),
+    "PbxError": ("._pbx", "PbxError"),
     "VernierGPUAccelerator": (".gpu_accel", "VernierGPUAccelerator"),
     "gpu_available": (".gpu_accel", "gpu_available"),
 }
@@ -34,6 +41,13 @@ __all__ = [
     "load_seqspec",
     "export_seqspec",
     "quantify_molecules",
+    "call_cells",
+    "read_pbx",
+    "load_pbx",
+    "write_pbx",
+    "is_pbx_source",
+    "PbxReader",
+    "PbxError",
     "VernierGPUAccelerator",
     "gpu_available",
 ]

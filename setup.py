@@ -71,6 +71,7 @@ def _make_extensions() -> list[Extension]:
                 "src/vernier/_native/vernier_fast.hpp",
                 "src/vernier/_native/vernier_gz.hpp",
                 "src/vernier/_native/vernier_incidence.hpp",
+            "src/vernier/_native/vernier_cells.hpp",
             "src/vernier/_native/vernier_quant.hpp",
                 "src/vernier/_native/vernier_sra.hpp",
                 "src/vernier/_native/vernier_shard.hpp",

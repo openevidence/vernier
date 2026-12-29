@@ -582,7 +582,7 @@ def test_v061_caller_noncanonical_csr_inf_and_zero_genes():
     p_zg = call_cells_dm_gtest_native(X_zero_g, fdr_alpha=0.01, n_mc=64, mc_seed=42, n_threads=1, obs_names=[f"Z{i}" for i in range(16)])
     assert p_zg.shape == (16,) and np.all(p_zg == 0.0)
     lib = get_lib()
-    fn = lib.vernier_call_cells_dm_gtest
+    fn = lib.vernier_call_cells
     out_poison = np.full(16, 999.0, dtype=np.float32)
     ip0 = np.zeros(17, dtype=np.int64)
     ix0 = np.zeros(0, dtype=np.int32)
@@ -592,7 +592,7 @@ def test_v061_caller_noncanonical_csr_inf_and_zero_genes():
         ip0.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
         ix0.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         da0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        0.01, 64, 42, 1, ctypes.POINTER(ctypes.c_uint64)(),
+        0.01, 1, None,
         out_poison.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
     )
     assert called == 0 and np.all(out_poison == 0.0)

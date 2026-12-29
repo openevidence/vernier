@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.9.14] - 2026-12-28
+
+### Added
+- **Deterministic joint cell-vs-ambient mixture caller (`src/vernier/_native/vernier_cells.hpp`):** Replaces the Monte Carlo Dirichlet-multinomial G-test caller (`call_cells_dm_gtest_csr`) with an exact, order- and thread-count-invariant deterministic generative mixture model operating directly on molecule counts. Eliminates barcode-call variance across runs (`29 -> 0` flips across all `429,639` barcodes on `cb-10xv2-5cl`), raises 7-dataset mean barcode Jaccard from **`0.5860` to `0.7041` (`+11.81 pp`)**, cuts quantification time from **`78.1` to `66.7 s` (`-14.7%`)**, cuts total wall time from **`558.8` to `546.0 s` (`-2.3%`)**, keeps max peak RSS flat (**`2086.8 -> 2086.7 MB`**), and preserves byte-exact count matrices vs `v0.9.12` (**`max |dX| == 0.000000`**, `7/7` SHA-256 identical).
+- **Zero-dependency PBX1 v1 (`.pbx`) ingestion and export (`src/vernier/_pbx.py`):** Native read/write support for local files, HTTP(S) Range URLs, and open `PbxReader` handles across `vernier.read_pbx()`, `vernier.load_pbx()`, `vernier.write_pbx()`, `vernier.call_cells()`, `vernier call-cells`, `vernier map -o out.pbx`, and `vernier merge -o out.pbx`, with zero new mandatory dependencies and optional delegation to `panbiota_pbx` / `panbiota_atlas` (skipped when `load_counts=False`).
+
+### Fixed
+- **Compositional inversion & transformed/overdispersed nulls:** Eliminates inverted cell-vs-empty rankings in multi-cell-type libraries (Regime A1 AUROC `0.2715 -> 1.0000`, `FP_empty 100.0% -> 0.0%`; Regime B AUROC `0.0292 -> 0.9998`, `TP_Type2 1.9% -> 97.4%`) and achieves `0/1,500` (`0.00%`) false positives on binary `0/1`, `normalize_total(1e4)`, `log1p(norm1e4)`, `scaled_10x`, and `DM(conc=200)` nulls.
+- **High-depth scaling, fixed-point accumulator bounds, & OpenMP isolation:** Applies uniform library-wide `MOST / max_row_sum` rescaling (both before and after `how_often()`), guards all-zero (`nnz == 0`) matrices against `0/0` division, normalizes all fixed-point accumulators (`axis()`, `apart()`, `blend()`, and cell-evidence variance) against signed `int64_t` overflow/underflow, isolates `n_threads` per calling thread via `num_threads(...)` without mutating global OpenMP state, and guards null `out_p_cell` in `vernier_call_cells()`.
+- **PBX & CLI hardening:** Enforces `math.prod(shape)` overflow protection, exact `int64` within-row index wraparound/duplicate validation across leading empty rows, `< 2^31` `int32` bounds, complete shard partitioning, immediate tail-truncation detection, newline/CR rejection in written identifiers, `svg_qval`/`svg_category` preservation, held-back legacy metadata stripping, and non-clobbering `--isoforms` output derivation alongside `-o out.pbx`.
+- **Memory hygiene:** Removes unused pre-saturation count copies (`x_tot_presat` / `X_tot_presat`) from `vernier_quant.hpp` and `quantify.py`.
+
+### Known Limitations
+- **Single-composition zero-soup boundary (`soup == 0`):** When a matrix contains a single homogeneous composition with no low-UMI empty-droplet background (`soup == 0`), cell vs empty identity is non-identifiable from composition alone and falls back to the empirical depth prior (~1,460 UMIs): pre-filtered pure cell plates below ~1,460 UMIs under-call, whereas cell-free single-composition ramps above ~1,460 UMIs (e.g., `linspace(80, 4200, 250)`) call barcodes as cells.
+
 ## [0.9.12] - 2026-12-28
 
 ### Fixed

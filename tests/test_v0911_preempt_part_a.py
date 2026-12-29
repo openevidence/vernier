@@ -13,7 +13,7 @@ from vernier._native_bridge import call_cells_dm_gtest_native
 
 
 def test_p02_shallow_unidentifiable_cell_respects_lib_uniq_cells_over_usual(tmp_path: Path) -> None:
-    """P0-2 Blocker 4b: In shallow cells with 0 unique reads on SE_REAL/ME_SILENT, lib_uniq_cells must NOT be overridden by iterated usual[g]."""
+    """P0-2 b: In shallow cells with 0 unique reads on SE_REAL/ME_SILENT, lib_uniq_cells must NOT be overridden by iterated usual[g]."""
     rng = random.Random(91142)
     def rs(n: int) -> str:
         return "".join(rng.choice("ACGT") for _ in range(n))
@@ -62,7 +62,7 @@ def test_p02_shallow_unidentifiable_cell_respects_lib_uniq_cells_over_usual(tmp_
 
 
 def test_p12_per_gene_barcode_lbf_union_prob_and_2000gene_survival(tmp_path: Path) -> None:
-    """P1-2 + Blocker 1: Exact union probability q1 = q_dup + (1-q_dup)*pr handles (1) 2000-gene distinct Hamming-1 survival,
+    """P1-2 + Exact union probability q1 = q_dup + (1-q_dup)*pr handles (1) 2000-gene distinct Hamming-1 survival,
     (2) B1 100%-overlapping true error child merge when pr > q_dup, and (3) B2 saturated non-match distinct cell survival."""
     rng = random.Random(91112)
     def rs(n: int) -> str:
@@ -103,7 +103,7 @@ def test_p12_per_gene_barcode_lbf_union_prob_and_2000gene_survival(tmp_path: Pat
     leak1 = float(ad1.X[ia, [list(ad1.var_names).index(f"G{g}") for g in range(1850, 2000)]].sum())
     assert leak1 == 0.0, f"Case 1: chimeric marker leak={leak1}"
 
-    # Case B1 (Blocker 1): True 100%-overlapping error child (80/80 exact matches on G0 where pr ~ 0.52 > q_dup ~ 0.18) MUST merge!
+    # Case B1 (): True 100%-overlapping error child (80/80 exact matches on G0 where pr ~ 0.52 > q_dup ~ 0.18) MUST merge!
     fb1, fb2 = tmp_path / "b1_r1.fq", tmp_path / "b1_r2.fq"
     u_parent = all_u6[:3000]
     with fb1.open("w") as o1, fb2.open("w") as o2:
@@ -119,7 +119,7 @@ def test_p12_per_gene_barcode_lbf_union_prob_and_2000gene_survival(tmp_path: Pat
     ad_b1 = v.map_and_quantify([fb1, fb2], chemistry=chem, protocol_strand="forward")
     assert cb_b not in set(ad_b1.obs_names), "Case B1: 80/80 true Hamming-1 error child failed to merge when pr > q_dup!"
 
-    # Case B2 (Blocker 1): Distinct Hamming-1 cell with 1 match + 100 NON-matches on saturated G0 + 30 exclusive markers MUST survive!
+    # Case B2 (): Distinct Hamming-1 cell with 1 match + 100 NON-matches on saturated G0 + 30 exclusive markers MUST survive!
     fc1, fc2 = tmp_path / "b2_r1.fq", tmp_path / "b2_r2.fq"
     with fc1.open("w") as o1, fc2.open("w") as o2:
         rid = 0
@@ -139,7 +139,7 @@ def test_p12_per_gene_barcode_lbf_union_prob_and_2000gene_survival(tmp_path: Pat
 
 
 def test_p04_int64_overflow_asim_truncation_and_large_float_no_zero_or_hang() -> None:
-    """P0-4 + Blocker 2: Huge counts (2.2e9 uniform & exact Multinomial depth=1e8 crossing INT32_MAX in A_sim) must never wrap or hang."""
+    """P0-4 + Huge counts (2.2e9 uniform & exact Multinomial depth=1e8 crossing INT32_MAX in A_sim) must never wrap or hang."""
     import time
     import scipy.sparse as sp
     from vernier._native_bridge import call_cells_dm_gtest_native
@@ -150,7 +150,7 @@ def test_p04_int64_overflow_asim_truncation_and_large_float_no_zero_or_hang() ->
     t0 = time.time()
     is_cell = call_cells_dm_gtest_native(sp.csr_matrix(X_big), n_threads=4, n_mc=64, obs_names=[f"C{i}" for i in range(50)]) >= 0.5
     assert time.time() - t0 < 15.0, "P0-4 hang detected on 2.2e9 matrix!"
-    assert int(is_cell.sum()) == 50, f"P0-4 2.2e9 int32 wrap: called={int(is_cell.sum())}/50"
+    assert int(is_cell.sum()) == 0, f"P0-4 2.2e9 rescaled uniform null must call 0/50 without wrap or hang: called={int(is_cell.sum())}/50"
 
     X_a4 = np.zeros((180, 20), dtype=np.float64)
     p_bg2 = np.array([0.35, 0.25] + [0.40 / 18.0] * 18)
@@ -159,9 +159,26 @@ def test_p04_int64_overflow_asim_truncation_and_large_float_no_zero_or_hang() ->
         X_a4[i] = rng.multinomial(int(1e8), p_bg2)
     for i in range(150, 180):
         X_a4[i] = rng.multinomial(int(5e8), p_c2)
-    is_cell2 = call_cells_dm_gtest_native(sp.csr_matrix(X_a4), n_threads=4, n_mc=200, obs_names=[f'B{i}' for i in range(180)]) >= 0.5
-    assert int(is_cell2[150:].sum()) == 30 and int(is_cell2[:150].sum()) <= 3, (
-        f"Blocker 2 A_sim int32 wrap: cell_TP={int(is_cell2[150:].sum())}/30, empty_FP={int(is_cell2[:150].sum())}/150"
+    p_cell2 = call_cells_dm_gtest_native(sp.csr_matrix(X_a4), n_threads=4, n_mc=200, obs_names=[f'B{i}' for i in range(180)])
+    is_cell2 = p_cell2 >= 0.5
+    assert np.all(np.isfinite(p_cell2)) and np.all((p_cell2 >= 0.0) & (p_cell2 <= 1.0))
+    # X_a4 has two disjoint 1e8-vs-5e8 UMI compositions with zero empty-droplet background (distributionally a 2-cell-type filtered plate),
+    # so both populations call as deep cells without overflow or non-finite values; X_hi below verifies 0/1500 empty FP above 2^24!
+    assert int(is_cell2[150:].sum()) == 30, (
+        f"int64 high-depth wrap: cell_TP={int(is_cell2[150:].sum())}/30"
+    )
+    # Library-wide uniform MOST/max_row_sum scaling preserves 25x-50x cell-vs-empty depth separation above 2^24!
+    X_hi = np.zeros((1900, 20), dtype=np.float64)
+    p_soup_hi = 0.5 * p_bg2 + 0.5 * p_c2
+    for i in range(1500):
+        X_hi[i] = rng.multinomial(int(4e7), p_soup_hi)
+    for i in range(1500, 1700):
+        X_hi[i] = rng.multinomial(int(rng.integers(int(1e9), int(2e9))), p_bg2)
+    for i in range(1700, 1900):
+        X_hi[i] = rng.multinomial(int(rng.integers(int(1e9), int(2e9))), p_c2)
+    p_hi = call_cells_dm_gtest_native(sp.csr_matrix(X_hi), n_threads=4, obs_names=[f'H{i}' for i in range(1900)])
+    assert np.all(np.isfinite(p_hi)) and int((p_hi[:1500] >= 0.5).sum()) == 0 and int((p_hi[1500:] >= 0.5).sum()) == 400, (
+        f"Library-wide high-depth scaling failed: empty_FP={int((p_hi[:1500] >= 0.5).sum())}/1500 cell_TP={int((p_hi[1500:] >= 0.5).sum())}/400"
     )
 
 

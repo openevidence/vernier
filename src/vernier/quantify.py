@@ -13,6 +13,8 @@ Implements:
 """
 from __future__ import annotations
 
+import os
+
 from collections import Counter, defaultdict
 import math
 from pathlib import Path
@@ -378,7 +380,7 @@ def quantify_molecules(
     n_cells = len(cells)
 
     tot_r, tot_c, tot_v = [], [], []
-    presat_r, presat_c, presat_v = [], [], []
+    sure_r, sure_c, sure_v = [], [], []
     spl_r, spl_c, spl_v = [], [], []
     uns_r, uns_c, uns_v = [], [], []
     amb_r, amb_c, amb_v = [], [], []
@@ -518,6 +520,12 @@ def quantify_molecules(
                         eff_t = tuple(sorted(u_t))
                     eq_tx[eff_t] += 1.0
 
+        # For the cell caller: molecules that suit one gene only, by gene and splice state
+        for state, eq_sub in enumerate((eq_s, eq_u, eq_a)):
+            for eq, c in eq_sub.items():
+                if len(eq) == 1:
+                    sure_r.append(ci); sure_c.append(3 * eq[0] + state); sure_v.append(c)
+
         # Run ONE coupled monotone SQUAREM EM on eq_tot, then project spliced/unspliced/ambiguous
         # using the exact converged per-gene posterior responsibilities -> guarantees S + U + A == X!
         g_tot, theta_g = _squarem_per_cell_em_posterior(eq_tot)
@@ -547,8 +555,6 @@ def quantify_molecules(
         g_tot = _project_layer(eq_tot)
         t_tot, _ = _squarem_per_cell_em_posterior(eq_tx)
 
-        for g, val in sorted(g_tot.items()):
-            presat_r.append(ci); presat_c.append(g); presat_v.append(val)
         if apply_renyi2_saturation and has_umi and m_eff > 100.0:
             for g in list(g_tot.keys()):
                 u_obs = g_tot[g]
@@ -574,9 +580,8 @@ def quantify_molecules(
             iso_r.append(ci); iso_c.append(ti); iso_v.append(val)
 
     X_tot = sp.csr_matrix((np.asarray(tot_v, dtype=np.float32), (tot_r, tot_c)), shape=(n_cells, n_genes))
-    X_tot_presat = sp.csr_matrix((np.asarray(presat_v, dtype=np.float32), (presat_r, presat_c)), shape=(n_cells, n_genes))
-    from ._native_bridge import call_cells_dm_gtest_native
-    p_cell = call_cells_dm_gtest_native(X_tot_presat, fdr_alpha=0.01, n_mc=2048, mc_seed=42, obs_names=cells)
+    from ._native_bridge import call_cells_native
+    p_cell = call_cells_native(sp.csr_matrix((np.asarray(sure_v, dtype=np.float32), (sure_r, sure_c)), shape=(n_cells, 3 * n_genes)), obs_names=cells)
     X_spl = sp.csr_matrix((np.asarray(spl_v, dtype=np.float32), (spl_r, spl_c)), shape=(n_cells, n_genes))
     X_uns = sp.csr_matrix((np.asarray(uns_v, dtype=np.float32), (uns_r, uns_c)), shape=(n_cells, n_genes))
     X_amb = sp.csr_matrix((np.asarray(amb_v, dtype=np.float32), (amb_r, amb_c)), shape=(n_cells, n_genes))
@@ -602,3 +607,57 @@ def quantify_molecules(
     adata.uns["vernier_umi_m_eff"] = float(m_eff)
     return adata
 
+def call_cells(
+    counts_or_source,
+    *,
+    obs_names: list[str] | None = None,
+    return_anndata: bool = False,
+):
+    """Run VERNIER's native joint cell-vs-ambient mixture caller on a count matrix, AnnData, `.h5ad`, or `.pbx` file/URL.
+
+    Returns
+    -------
+    If `return_anndata=True`, returns an `AnnData` with `obs["p_cell"]` and `obs["is_cell"]` populated.
+    Otherwise returns `(is_cell: np.ndarray[bool], p_cell: np.ndarray[float32])` matching the row order of the input.
+    """
+    from ._native_bridge import call_cells_native
+    from ._pbx import is_pbx_source, load_pbx
+
+    adata = None
+    if is_pbx_source(counts_or_source):
+        if return_anndata:
+            adata = load_pbx(counts_or_source, as_anndata=True, load_counts=True)
+            X = sp.csr_matrix(adata.X, dtype=np.float32)
+            if obs_names is None:
+                obs_names = [str(b) for b in adata.obs_names]
+        else:
+            d = load_pbx(counts_or_source, as_anndata=False, load_counts=True)
+            X = sp.csr_matrix(d["X"], dtype=np.float32)
+            if obs_names is None:
+                obs_names = list(d["barcodes"])
+    elif isinstance(counts_or_source, (str, os.PathLike)):
+        import anndata as ad
+        adata = ad.read_h5ad(counts_or_source)
+        X = sp.csr_matrix(adata.X, dtype=np.float32)
+        if obs_names is None:
+            obs_names = [str(b) for b in adata.obs_names]
+    elif hasattr(counts_or_source, "X") and hasattr(counts_or_source, "obs_names"):
+        adata = counts_or_source
+        X = sp.csr_matrix(adata.X, dtype=np.float32)
+        if obs_names is None:
+            obs_names = [str(b) for b in adata.obs_names]
+    else:
+        X = sp.csr_matrix(counts_or_source, dtype=np.float32)
+
+    p_cell = np.asarray(call_cells_native(X, obs_names=obs_names), dtype=np.float32)
+    is_cell = p_cell >= np.float32(0.5)
+    if return_anndata:
+        if adata is None:
+            import anndata as ad
+            import pandas as pd
+            idx = obs_names if obs_names is not None else [str(i) for i in range(X.shape[0])]
+            adata = ad.AnnData(X=X, obs=pd.DataFrame(index=pd.Index(idx, name="barcode")))
+        adata.obs["p_cell"] = p_cell
+        adata.obs["is_cell"] = is_cell
+        return adata
+    return is_cell, p_cell

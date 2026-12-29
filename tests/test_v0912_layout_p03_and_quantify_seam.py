@@ -171,13 +171,13 @@ def test_p22_python_quantify_presat_depth_gradient_null_zero_fp(tmp_path: Path) 
     n_genes = 20
     p_bg = np.array([0.55, 0.20] + [0.25 / (n_genes - 2)] * (n_genes - 2), dtype=np.float64)
     cbs: list[str] = []
-    while len(cbs) < 250:
+    while len(cbs) < 300:
         c = _rdna(rng, 16)
         if all(sum(a != b for a, b in zip(c, x)) >= 4 for x in cbs):
             cbs.append(c)
     u_pool = ["".join(t) for t in itertools.product("ACGT", repeat=6)]
     mol_tsv = tmp_path / "mols.tsv"
-    depths = np.linspace(80, 4200, 250).astype(int)
+    depths = np.concatenate([rng.poisson(25, 200).clip(5, 60), np.linspace(80, 4200, 100).astype(int)])
     with mol_tsv.open("w") as f:
         for cb, dep in zip(cbs, depths):
             cnts = rng.multinomial(int(dep), p_bg)
@@ -189,7 +189,7 @@ def test_p22_python_quantify_presat_depth_gradient_null_zero_fp(tmp_path: Path) 
     genes_meta = [(f"G{g}", f"G{g}", "chr1", "+") for g in range(n_genes)]
     ad = quantify_molecules(mol_tsv, genes_meta=genes_meta, txs_meta=[], apply_renyi2_saturation=True)
     n_fp = int((ad.obs["p_cell"].to_numpy() >= 0.5).sum())
-    assert n_fp == 0, f"Expected 0 FP on pre-saturation depth-gradient null, got {n_fp}/250"
+    assert n_fp == 0, f"Expected 0 FP on pre-saturation depth-gradient null, got {n_fp}/300"
 
 
 def test_p22_python_deconvolve_5bp_umi_multigene_tuple_and_union_prob() -> None:

@@ -2008,9 +2008,9 @@ const char* vernier_map_and_quantify_long(
         const auto gforms = gene_forms(idx.gtf);
         if (is_ss3_se) {
             QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false, gforms);
-            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gforms);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gforms, nullptr, false);
             QuantResult qr_f;
-            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gforms);
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gforms, nullptr, false);
             for (int k = 0; k < 3; ++k) qr_u.unlike[k] += qr_i.unlike[k];
             merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
@@ -3460,9 +3460,9 @@ const char* vernier_map_and_quantify_paired_ex(
         if (is_ss3) {
             const auto gforms = gene_forms(idx.gtf);
             QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false, gforms);
-            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gforms);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gforms, nullptr, false);
             QuantResult qr_f;
-            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gforms);
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gforms, nullptr, false);
             for (int k = 0; k < 3; ++k) qr_u.unlike[k] += qr_i.unlike[k];
             merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
@@ -3537,9 +3537,9 @@ const char* vernier_merge_shards(
         if (is_ss3) {
             const auto gforms = gene_forms(idx.gtf);
             QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false, gforms);
-            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gforms);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false, gforms, nullptr, false);
             QuantResult qr_f;
-            if (want_iso) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gforms);
+            if (want_iso) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true, gforms, nullptr, false);
             for (int k = 0; k < 3; ++k) qr_u.unlike[k] += qr_i.unlike[k];
             merge_ss3_quant_results(qr_u, qr_i, want_iso ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
             vh->last_qr = std::move(qr_u);
@@ -3594,31 +3594,25 @@ const char* vernier_merge_shards(
 } // extern "C"
 
 
-extern "C" int64_t vernier_call_cells_dm_gtest(
-    int64_t n_obs,
-    int64_t n_genes,
-    const int64_t* indptr,
-    const int32_t* indices,
-    const float* data,
-    double fdr_alpha,
-    int n_mc,
-    uint64_t mc_seed,
-    int n_threads,
-    const uint64_t* obs_hashes,
-    float* out_p_cell
-) {
-    if (n_obs <= 0 || !out_p_cell) return 0;
-    if (n_genes <= 0 || !indptr || ((!indices || !data) && indptr[n_obs] > 0)) {
-        std::fill_n(out_p_cell, static_cast<size_t>(n_obs), 0.0f);
-        return 0;
+extern "C" int64_t vernier_call_cells(int64_t n_obs, int64_t n_features, const int64_t* indptr, const int32_t* indices, const float* data, double error, int n_threads, const char* names, float* out_p_cell) {
+    try {
+        if (n_features < 0 || n_features > INT32_MAX) throw std::invalid_argument("the number of features");
+        if (n_obs > 0 && !out_p_cell) throw std::invalid_argument("out_p_cell is null");
+        std::vector<std::string> barcodes;
+        if (names) {
+            barcodes.reserve(static_cast<size_t>(std::max<int64_t>(n_obs, 0)));
+            for (const char* a = names; *a;) {
+                const char* b = std::strchr(a, '\n');
+                if (!b) throw std::invalid_argument("a name without an end");
+                barcodes.emplace_back(a, b);
+                a = b + 1;
+            }
+        }
+        const auto calls = vernier::cells::call_cells({indptr, indices, data, n_obs, static_cast<int32_t>(n_features)}, names ? &barcodes : nullptr, error, n_threads);
+        std::copy(calls.p_cell.begin(), calls.p_cell.end(), out_p_cell);
+        return calls.called;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vernier_call_cells: %s\n", e.what());
+        return -1;
     }
-    std::vector<float> p_vec;
-    std::vector<uint8_t> is_vec;
-    int64_t called = vernier::call_cells_dm_gtest_csr(
-        static_cast<size_t>(n_obs), static_cast<size_t>(n_genes),
-        indptr, indices, data, p_vec, is_vec,
-        n_threads, fdr_alpha, n_mc, mc_seed, obs_hashes
-    );
-    std::memcpy(out_p_cell, p_vec.data(), static_cast<size_t>(n_obs) * sizeof(float));
-    return called;
 }

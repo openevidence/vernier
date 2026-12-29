@@ -663,72 +663,47 @@ def is_sra_path(path: str | Path) -> bool:
         return False
 
 
-def _fnv1a_obs_hashes(obs_names) -> np.ndarray:
-    mask = (1 << 64) - 1
-    out = np.empty(len(obs_names), dtype=np.uint64)
-    for i, s in enumerate(obs_names):
-        h = 14695981039346656037
-        for b in str(s).encode("utf-8"):
-            h = ((h ^ b) * 1099511628211) & mask
-        out[i] = h
-    return out
+def call_cells_native(X_csr, error: float = 0.01, n_threads: int = 0, obs_names=None) -> np.ndarray:
+    """The chance that each barcode of a count matrix (barcodes x features) holds a cell; those of one half and more are the calls.
 
-
-def call_cells_dm_gtest_native(
-    X_csr,
-    fdr_alpha: float = 0.01,
-    n_mc: int = 2048,
-    mc_seed: int = 42,
-    n_threads: int = 0,
-    obs_names=None,
-) -> np.ndarray:
-    """Invoke the compiled C++20 compositional ambient-profile cell caller directly."""
-    import os
-    lib = get_lib()
-    fn = lib.vernier_call_cells_dm_gtest
-    fn.argtypes = [
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int32),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_double,
-        ctypes.c_int,
-        ctypes.c_uint64,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    fn.restype = ctypes.c_int64
+    error      a type of RNA whose usual barcode could be one of the soup's with odds no smaller than this holds no cells
+    obs_names  the barcodes' sequences: one base over and over is no barcode. Without them such barcodes may be called, and a warning says so
+    The mapper counts features by gene and splice state, and only molecules that suit one gene; counts by gene will do.
+    """
+    if not (np.isfinite(error) and 0.0 < error < 1.0):
+        raise ValueError(f"error must lie between 0 and 1, not {error}")
     X = X_csr.tocsr()
-    n_obs, n_genes = int(X.shape[0]), int(X.shape[1])
-    if n_obs == 0:
-        return np.zeros(0, dtype=np.float32)
-    ip = np.ascontiguousarray(X.indptr, dtype=np.int64)
-    ix = np.ascontiguousarray(X.indices, dtype=np.int32)
-    da = np.ascontiguousarray(X.data, dtype=np.float32)
+    n_obs, n_features = (int(k) for k in X.shape)
+    if n_features > np.iinfo(np.int32).max:
+        raise ValueError(f"{n_features} features are more than 32 bits can number")
+    names = None
     if obs_names is None:
         import warnings
-        warnings.warn(
-            "call_cells_dm_gtest_native called with obs_names=None; identical single-molecule rows "
-            "use content-based hashing which can mildly correlate cross-fitting splits. "
-            "Pass unique obs_names (as the mapping pipeline does) for strict split independence.",
-            UserWarning,
-            stacklevel=2,
-        )
-    oh_arr = _fnv1a_obs_hashes(obs_names) if obs_names is not None else None
-    oh_ptr = oh_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if oh_arr is not None else ctypes.POINTER(ctypes.c_uint64)()
+        warnings.warn("obs_names=None: a barcode that is one base over and over cannot be told from a cell's", UserWarning, stacklevel=2)
+    else:
+        names = [str(b) for b in obs_names]
+        if len(names) != n_obs:
+            raise ValueError(f"{len(names)} obs_names for {n_obs} barcodes")
+        if any("\n" in b or "\0" in b for b in names):
+            raise ValueError("obs_names must not hold line ends or null characters")
+        names = "".join(b + "\n" for b in names).encode()
     out = np.zeros(n_obs, dtype=np.float32)
-    nt = int(n_threads) if int(n_threads) > 0 else max(1, min(32, os.cpu_count() or 1))
-    fn(
-        n_obs, n_genes,
-        ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        ix.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        da.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        float(fdr_alpha), int(n_mc), int(mc_seed), nt,
-        oh_ptr,
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-    )
+    i64, i32, f32 = (ctypes.POINTER(t) for t in (ctypes.c_int64, ctypes.c_int32, ctypes.c_float))
+    fn = get_lib().vernier_call_cells
+    fn.argtypes = [ctypes.c_int64, ctypes.c_int64, i64, i32, f32, ctypes.c_double, ctypes.c_int, ctypes.c_char_p, f32]
+    fn.restype = ctypes.c_int64
+    ptr, idx, val = (np.ascontiguousarray(a, dtype=t) for a, t in ((X.indptr, np.int64), (X.indices, np.int32), (X.data, np.float32)))
+    threads = int(n_threads) if int(n_threads) > 0 else max(1, min(32, os.cpu_count() or 1))
+    if fn(n_obs, n_features, ptr.ctypes.data_as(i64), idx.ctypes.data_as(i32), val.ctypes.data_as(f32), float(error), threads, names, out.ctypes.data_as(f32)) < 0:
+        raise ValueError("the cell caller refused this matrix (the reason is on standard error)")
     return out
+
+
+def call_cells_dm_gtest_native(X_csr, fdr_alpha: float = 0.01, n_mc=None, mc_seed=None, n_threads: int = 0, obs_names=None) -> np.ndarray:
+    """The former name of `call_cells_native`. `fdr_alpha` is its `error`; the caller draws no random numbers, so `n_mc` and `mc_seed` do nothing."""
+    if n_mc is not None or mc_seed is not None:
+        import warnings
+        warnings.warn("the cell caller draws no random numbers: n_mc and mc_seed do nothing", DeprecationWarning, stacklevel=2)
+    return call_cells_native(X_csr, error=fdr_alpha, n_threads=n_threads, obs_names=obs_names)
 
 

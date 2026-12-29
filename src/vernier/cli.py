@@ -67,6 +67,11 @@ def main(argv=None) -> int:
     p_map.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
     p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s) or local .sra archive")
 
+    p_cc = sub.add_parser("call-cells", help="Run joint cell-vs-ambient calling on a .pbx file/URL or .h5ad count matrix")
+    p_cc.add_argument("input", help="Input .pbx file/URL or .h5ad file")
+    p_cc.add_argument("-o", "--output", default=None, help="Optional output .h5ad or .pbx path with obs['p_cell'] and obs['is_cell']")
+    p_cc.add_argument("--json", action="store_true", help="Print JSON summary of called cells")
+
     p_mrg = sub.add_parser("merge", help="Merge raw unfiltered .vsh shards and run global UMI dedup, EM quantification, and cell calling once")
     p_mrg.add_argument("--index", required=True, help="VERNIER .vidx index used to generate the shards")
     p_mrg.add_argument("-o", "--output", required=True, help="Output .h5ad path")
@@ -155,24 +160,78 @@ def main(argv=None) -> int:
         adata = res
         iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
         tx_ids = adata.uns.pop("vernier_tx_ids", None)
-        adata.write_h5ad(args.output)
+        if str(args.output).lower().endswith('.pbx'):
+            from ._pbx import write_pbx
+            write_pbx(adata, args.output)
+        else:
+            adata.write_h5ad(args.output)
         if args.isoforms and iso_mat is not None:
             import anndata as ad, pandas as pd
             ad_iso = ad.AnnData(X=iso_mat, obs=adata.obs.copy(), var=pd.DataFrame(index=tx_ids))
-            ad_iso.write_h5ad(args.isoforms)
+            iso_out = str(args.isoforms)
+            if iso_out == "1" or iso_out == str(args.output):
+                base_out = str(args.output)
+                for ext in (".h5ad", ".pbx"):
+                    if base_out.lower().endswith(ext):
+                        base_out = base_out[: -len(ext)]
+                        break
+                iso_out = base_out + ".isoforms.h5ad"
+            if iso_out.lower().endswith(".pbx"):
+                from ._pbx import write_pbx
+                write_pbx(ad_iso, iso_out)
+            else:
+                ad_iso.write_h5ad(iso_out)
         print(json.dumps({"shape": list(adata.shape), "chemistry": adata.uns["vernier_chemistry"],
                           "mapping": adata.uns["vernier_mapping_stats"]}, indent=2))
+    elif args.cmd == "call-cells":
+        from .quantify import call_cells
+        if args.output:
+            adata = call_cells(args.input, return_anndata=True)
+            if str(args.output).lower().endswith(".pbx"):
+                from ._pbx import write_pbx
+                write_pbx(adata, args.output)
+            else:
+                adata.write_h5ad(args.output)
+            n_obs = int(adata.n_obs)
+            n_called = int(adata.obs["is_cell"].sum())
+        else:
+            is_cell, _p = call_cells(args.input, return_anndata=False)
+            n_obs = int(is_cell.size)
+            n_called = int(is_cell.sum())
+        summary = {"input": args.input, "n_obs": n_obs, "n_called": n_called, "output": args.output}
+        if args.json:
+            print(json.dumps(summary))
+        else:
+            print(f"[vernier call-cells] {n_called}/{n_obs} cells called" + (f" -> {args.output}" if args.output else ""))
+        return 0
+
     elif args.cmd == "merge":
         from .pipeline import Vernier
         v = Vernier.load_index(args.index, n_threads=args.threads)
         adata = v.merge_shards(args.shards, compute_isoforms=bool(args.isoforms))
         iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
         tx_ids = adata.uns.pop("vernier_tx_ids", None)
-        adata.write_h5ad(args.output)
+        if str(args.output).lower().endswith('.pbx'):
+            from ._pbx import write_pbx
+            write_pbx(adata, args.output)
+        else:
+            adata.write_h5ad(args.output)
         if args.isoforms and iso_mat is not None:
             import anndata as ad, pandas as pd
             ad_iso = ad.AnnData(X=iso_mat, obs=adata.obs.copy(), var=pd.DataFrame(index=tx_ids))
-            ad_iso.write_h5ad(args.isoforms)
+            iso_out = str(args.isoforms)
+            if iso_out == "1" or iso_out == str(args.output):
+                base_out = str(args.output)
+                for ext in (".h5ad", ".pbx"):
+                    if base_out.lower().endswith(ext):
+                        base_out = base_out[: -len(ext)]
+                        break
+                iso_out = base_out + ".isoforms.h5ad"
+            if iso_out.lower().endswith(".pbx"):
+                from ._pbx import write_pbx
+                write_pbx(ad_iso, iso_out)
+            else:
+                ad_iso.write_h5ad(iso_out)
         print(json.dumps({"shape": list(adata.shape), "chemistry": adata.uns.get("vernier_chemistry", {}),
                           "mapping": adata.uns["vernier_mapping_stats"]}, indent=2))
     return 0
