@@ -672,7 +672,7 @@
       },
       {
         "dataset": "10x_pbmc_1k_5p",
-        "kind": "real_sealed",
+        "kind": "real_blind",
         "truth_cb": 16,
         "truth_umi": 10,
         "pred_cb": 16,
@@ -691,7 +691,7 @@
         "pass": true
       }
     ],
-    "sealed_blind_pbmc_1k_5p": {
+    "blind_blind_pbmc_1k_5p": {
       "sha256_manifest_verified": true,
       "truth_cb_umi_strand": [
         16,

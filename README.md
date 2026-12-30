@@ -1,6 +1,6 @@
 # VERNIER (`vernier-sc`)
 
-[Paper (PDF)](paper/VERNIER.pdf) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE) · Python 3.10+
+[Changelog](CHANGELOG.md) · [MIT License](LICENSE) · Python 3.10+
 
 **VERNIER** is a single-cell RNA-seq read mapper and quantifier with no tuning knobs. You pass raw FASTQ, SRA, or `.pbx` files, and VERNIER returns an unfiltered, splice-aware count matrix that you can pass directly into [Meniscus](https://github.com/openevidence/meniscus) or any standard single-cell workflow.
 

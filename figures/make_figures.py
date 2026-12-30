@@ -289,7 +289,7 @@ def fig2():
                  "cb_spans": [(0, r["pred_cb"])] if r["mode"] == "standard_droplet" else [],
                  "umi_span": (r["pred_cb"], r["pred_cb"] + r["pred_umi"]) if r["mode"] == "standard_droplet" else None}
         assert (d["cb_len"], d["umi_len"]) == (r["pred_cb"], r["pred_umi"]), name
-        label = pretty.get(name, name) + (" (sealed)" if r["kind"] == "real_sealed" else "")
+        label = pretty.get(name, name) + (" (blind)" if r["kind"] == "real_blind" else "")
         rows.append((label, d, f"{r['truth_cb']} + {r['truth_umi']}", r["pass"], "sim" if r["kind"] == "synthetic" else "real"))
     n = len(rows); ax.set_xlim(0, 100); ax.set_ylim(n + 3.0, -2.7)
     X_NAME, X_G0, X_G1, X_FD, X_RD, X_ST, X_OK = 0, 34, 59, 66.5, 76, 85.5, 95.5
@@ -340,7 +340,7 @@ def fig2():
     ax.plot([X_G0 + 33], [yk], marker="D", ms=4, color=MUTE); ax.text(X_G0 + 34.8, yk, "adapter", va="center", fontsize=XS)
     
     ax.text(X_NAME, yk, "Zero flags, no barcode list", va="center", fontsize=XS, color=MUTE)
-    sb = BC["sealed_blind_pbmc_1k_5p"]
+    sb = BC["blind_blind_pbmc_1k_5p"]
     if sb["sha256_manifest_verified"] and sb["exact_match"]:
         ax.text(X_NAME, yk + 1.35, "Sealed set: files checked against a SHA-256 manifest before the run; the strand was\nalso recovered (antisense, as expected of 5′ chemistry).",
                 va="center", fontsize=6.3, color=MUTE, linespacing=1.25).set_in_layout(False)
