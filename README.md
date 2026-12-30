@@ -78,12 +78,12 @@ VERNIER runs in one C++20 native engine with Python bindings. First, it samples 
 ## Citation
 
 ```bibtex
-@software{vernier2026,
-  author  = {Tarashansky, Alexander},
-  title   = {VERNIER: Universal zero-configuration single-cell read mapping and quantification},
+@software{tarashansky2026vernier,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
   year    = {2026},
-  version = {0.9.14},
-  url     = {https://github.com/openevidence/vernier}
+  url     = {https://github.com/openevidence/vernier},
+  note    = {Corresponding author: OpenEvidence}
 }
 ```
 
