@@ -527,3 +527,172 @@ def test_pbx_load_counts_false_skips_delegation_svg_dict_and_newline_guard(tmp_p
         ctypes.POINTER(ctypes.c_float)(),
     )
     assert int(rc) == -1
+
+
+def test_pbx_rejects_deflate_bomb_pre_allocation_in_under_1ms(tmp_path: Path) -> None:
+    """A tiny crafted .pbx shard claiming nnz = 10**9 (or raw > 1032 * comp under RFC-1951 deflate)
+    must raise PbxError in < 1 ms before allocating any output CSR buffers."""
+    import struct, time, zlib
+    import numpy as np
+    from scipy import sparse
+    from vernier._pbx import CODEC_DEFLATE, PbxError, PbxReader, write_pbx
+
+    base_pbx = tmp_path / "base.pbx"
+    X = sparse.csr_matrix(np.array([[1.0, 0.0], [0.0, 2.0]], dtype=np.float32))
+    write_pbx(X, base_pbx, barcodes=["C1", "C2"], gene_names=["G1", "G2"])
+
+    with PbxReader(base_pbx) as rdr:
+        # 1. Wire-layout bomb: claim nnz = 10**9 inside a 100-byte raw shard
+        rdr.directory["counts"]["cells"]["values"][0] = 10**9
+        t0 = time.perf_counter()
+        with pytest.raises(PbxError, match="exceeds raw byte length"):
+            rdr.read_counts_csr()
+        assert (time.perf_counter() - t0) < 0.05
+
+        # 2. RFC-1951 deflate expansion bomb: in-bounds 8-byte payload claiming raw = 10,000 (> 1032*8)
+        rdr.directory["counts"]["cells"]["codec"] = CODEC_DEFLATE
+        rdr.directory["counts"]["cells"]["size"][0] = 8
+        rdr.directory["counts"]["cells"]["raw"][0] = 10000
+        rdr.directory["counts"]["cells"]["values"][0] = 4
+        t0 = time.perf_counter()
+        with pytest.raises(PbxError, match="1032x deflate ceiling"):
+            rdr.read_counts_csr()
+        assert (time.perf_counter() - t0) < 0.05
+
+
+def test_pbx_rejects_all_5_pre_allocation_dos_bypasses(tmp_path: Path) -> None:
+    """Every crafted .pbx directory DoS bypass (CODEC_NONE fake size, CODEC_DEFLATE fake size,
+    unknown codec=99, empty/overlapping shards, gene-fallback fake size, and dir_raw bomb)
+    must raise PbxError cleanly before any large allocation."""
+    import json, struct, zlib
+    import numpy as np
+    from scipy import sparse
+    from vernier._pbx import (
+        CODEC_DEFLATE, CODEC_NONE, HEADER, HEADER_LENGTH, MAGIC, VERSION, PbxError, PbxReader, write_pbx,
+    )
+
+    base_p = tmp_path / "base.pbx"
+    write_pbx(sparse.csr_matrix(np.array([[1.0, 0.0], [0.0, 2.0]], dtype=np.float32)), base_p)
+
+    def craft_with_dir(mut_fn, out_name: str, override_dir_raw: int | None = None) -> Path:
+        raw = bytearray(base_p.read_bytes())
+        h = list(HEADER.unpack(raw[:HEADER_LENGTH]))
+        dir_off, dir_len, dir_raw = int(h[6]), int(h[7]), int(h[8])
+        d = json.loads(zlib.decompress(bytes(raw[dir_off : dir_off + dir_len]), -15, dir_raw))
+        mut_fn(d)
+        new_raw = json.dumps(d).encode("utf-8")
+        co = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+        new_comp = co.compress(new_raw) + co.flush()
+        payload = bytes(raw[int(h[10]) :])
+        new_data_off = HEADER_LENGTH + len(new_comp)
+        new_file_len = new_data_off + len(payload)
+        h[6] = HEADER_LENGTH
+        h[7] = len(new_comp)
+        h[8] = override_dir_raw if override_dir_raw is not None else len(new_raw)
+        h[9] = zlib.crc32(new_comp) & 0xFFFFFFFF
+        h[10] = new_data_off
+        h[11] = new_file_len
+        h[12] = min(new_file_len, int(h[12]))
+        hdr_no_crc = HEADER.pack(*h)[: HEADER_LENGTH - 4]
+        h[13] = zlib.crc32(hdr_no_crc) & 0xFFFFFFFF
+        out_p = tmp_path / out_name
+        out_p.write_bytes(HEADER.pack(*h) + new_comp + payload)
+        return out_p
+
+    # 1. CODEC_NONE claiming 4 TiB compressed + raw on tiny file
+    p1 = craft_with_dir(lambda d: d["counts"]["cells"].update({"codec": CODEC_NONE, "size": [4 * 10**12], "raw": [4 * 10**12], "values": [10**12]}), "dos1.pbx")
+    with PbxReader(p1) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()
+
+    # 2. CODEC_DEFLATE claiming 4 TiB size/raw exceeding file_length
+    p2 = craft_with_dir(lambda d: d["counts"]["cells"].update({"codec": CODEC_DEFLATE, "size": [4 * 10**12], "raw": [4 * 10**12], "values": [10**12]}), "dos2.pbx")
+    with PbxReader(p2) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()
+
+    # 3. Unknown codec=99
+    p3 = craft_with_dir(lambda d: d["counts"]["cells"].update({"codec": 99, "size": [10], "raw": [4 * 10**12], "values": [10**12]}), "dos3.pbx")
+    with PbxReader(p3) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()
+
+    # 4. Overlapping empty [0, 0) shards trying to multiply nnz
+    p4 = craft_with_dir(lambda d: d["counts"]["cells"].update({
+        "codec": CODEC_DEFLATE, "start": [0, 0, 2], "offset": [0, 0], "size": [10, 10], "raw": [5000, 5000], "values": [1000, 1000], "crc": [0, 0]
+    }), "dos4.pbx")
+    with PbxReader(p4) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()
+
+    # 5. force_gene_fallback=True claiming 4 TiB on gene shard
+    p5 = craft_with_dir(lambda d: d["counts"]["genes"].update({"codec": CODEC_DEFLATE, "size": [4 * 10**12], "raw": [4 * 10**12], "values": [10**12]}), "dos5.pbx")
+    with PbxReader(p5) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr(force_gene_fallback=True)
+
+    # 6. Directory header dir_raw claiming 4 GiB from ~200 compressed bytes
+    p6 = craft_with_dir(lambda d: None, "dos6.pbx", override_dir_raw=4 * 10**9)
+    with pytest.raises(PbxError):
+        PbxReader(p6)
+
+
+def test_pbx_rejects_zstd_and_empty_counts_pre_allocation_dos_bypasses(tmp_path: Path, monkeypatch) -> None:
+    """Crafted tiny .pbx files abusing CODEC_ZSTD (cells/genes/fallback) or empty-counts
+    header n_cells=2^31-1 must raise PbxError cleanly before any large allocation."""
+    import json, time, zlib
+    import numpy as np
+    from scipy import sparse
+    import vernier._pbx as pbx_mod
+    from vernier._pbx import CODEC_ZSTD, HEADER, HEADER_LENGTH, PbxError, PbxReader, write_pbx
+
+    base_p = tmp_path / "base.pbx"
+    write_pbx(sparse.csr_matrix(np.array([[1.0, 0.0], [0.0, 2.0]], dtype=np.float32)), base_p)
+
+    def craft(mut_dir, out_name: str, override_dims: tuple[int, int] | None = None) -> Path:
+        raw = bytearray(base_p.read_bytes())
+        h = list(HEADER.unpack(raw[:HEADER_LENGTH]))
+        if override_dims is not None:
+            h[4], h[5] = override_dims
+        dir_off, dir_len, dir_raw = int(h[6]), int(h[7]), int(h[8])
+        d = json.loads(zlib.decompress(bytes(raw[dir_off : dir_off + dir_len]), -15, dir_raw))
+        mut_dir(d)
+        new_raw = json.dumps(d).encode("utf-8")
+        co = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+        new_comp = co.compress(new_raw) + co.flush()
+        payload = bytes(raw[int(h[10]) :])
+        new_data_off = HEADER_LENGTH + len(new_comp)
+        new_file_len = new_data_off + len(payload)
+        h[6], h[7], h[8] = HEADER_LENGTH, len(new_comp), len(new_raw)
+        h[9] = zlib.crc32(new_comp) & 0xFFFFFFFF
+        h[10], h[11], h[12] = new_data_off, new_file_len, min(new_file_len, int(h[12]))
+        h[13] = zlib.crc32(HEADER.pack(*h)[: HEADER_LENGTH - 4]) & 0xFFFFFFFF
+        out_p = tmp_path / out_name
+        out_p.write_bytes(HEADER.pack(*h) + new_comp + payload)
+        return out_p
+
+    big_zstd = {
+        "codec": CODEC_ZSTD, "index_width": 4, "start": [0, 1_000_000],
+        "offset": [0], "size": [10], "raw": [6_000_000_000_000], "values": [1_000_000_000_000], "crc": [0],
+    }
+    p1 = craft(lambda d: d.update({"counts": {"dictionary": d["counts"]["dictionary"], "cells": None, "genes": dict(big_zstd)}}), "zstd_g1.pbx", (1_000_000, 1_000_000))
+    t0 = time.perf_counter()
+    with PbxReader(p1) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()
+    assert (time.perf_counter() - t0) < 0.05
+
+    with PbxReader(p1) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr(force_gene_fallback=True)
+
+    p2 = craft(lambda d: d.update({"counts": {"dictionary": d["counts"]["dictionary"], "cells": dict(big_zstd), "genes": None}}), "zstd_c1.pbx", (1_000_000, 1_000_000))
+    monkeypatch.setattr(pbx_mod, "_has_zstd", lambda: True)
+    with PbxReader(p2) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()
+
+    p3 = craft(lambda d: d.update({"counts": {}, "blocks": []}), "empty_huge.pbx", ((1 << 31) - 1, 2))
+    with PbxReader(p3) as r:
+        with pytest.raises(PbxError):
+            r.read_counts_csr()

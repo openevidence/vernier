@@ -1920,7 +1920,9 @@ static inline std::string eulerian_dinuc_shuffle(const std::string& seq, uint64_
 // =============================================================================
 } // namespace vernier
 #include "vernier_fast.hpp"
+#include "vernier_index_stream.hpp"
 #include "vernier_projection.hpp"
+#include "vernier_assembly.hpp"
 namespace vernier {
 
 class VernierIndex {
@@ -1964,10 +1966,21 @@ public:
     double build_sec = 0.0;
 
     // Zero-copy mmap backing state
+    void* packed_base = nullptr;
+    size_t packed_size = 0;
+    bool private_image = false;
     void* mmap_base = nullptr;
     size_t mmap_size = 0;
     int mmap_fd = -1;
     bool is_ver6 = false;
+
+    std::unique_ptr<index_stream::Decoder> tape;
+    void dense() {
+        if (!tape) return;
+        tape->materialize();
+        tape.reset();
+        release_resident();
+    }
 
     VernierIndex() = default;
     VernierIndex(const VernierIndex&) = delete;
@@ -1976,9 +1989,11 @@ public:
 
     // Hand the index's memory-mapped pages back to the system; they return from the page cache when next used.
     void release_resident() const {
+        if (packed_base != nullptr && packed_base != MAP_FAILED) madvise(packed_base, packed_size, MADV_DONTNEED);
         if (mmap_base != nullptr && mmap_base != MAP_FAILED) madvise(mmap_base, mmap_size, MADV_DONTNEED);
     }
     void unmap_backing() {
+        tape.reset();
         genome.bits.clear();
         bucket_start.clear();
         fp_arr.clear();
@@ -1993,6 +2008,12 @@ public:
         if (mmap_base != nullptr && mmap_base != MAP_FAILED) {
             munmap(mmap_base, mmap_size);
         }
+        if (packed_base != nullptr && packed_base != MAP_FAILED) {
+            munmap(packed_base, packed_size);
+        }
+        packed_base = nullptr;
+        packed_size = 0;
+        private_image = false;
         mmap_base = nullptr;
         mmap_size = 0;
         if (mmap_fd >= 0) { ::close(mmap_fd); mmap_fd = -1; }
@@ -2128,13 +2149,12 @@ public:
     }
 
     // Low-RAM Streaming 16-Shard Build
-    void build(const std::string& fasta_path, const std::string& gtf_path, int n_threads = 0) {
+    void build(const std::string& fasta_path, const std::string& gtf_path, int n_threads = 0, bool streaming = false) {
         unmap_backing();
         int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         double t0 = omp_get_wtime();
 
         genome.load_fasta(fasta_path);
-        gtf.load_gtf(gtf_path, genome);
 
         use_64bit_pos = (genome.total_len > 4294000000ULL);
         is_ver6 = true;
@@ -2148,6 +2168,19 @@ public:
         uint32_t n_bkts = 1;
         while (uint64_t(n_bkts) * 6ULL < est_uniq && n_bkts < (1U << 25)) n_bkts <<= 1;
         bkt_mask = n_bkts - 1;
+        if (streaming && packed_layout()) {
+            index_stream::construction::Image archive;
+            gtf = GTFModel{};
+            {
+                index_stream::construction::Compiler<VernierIndex> compiler(*this, nt, t0);
+                compiler.run(archive.path, gtf_path);
+            }
+            gtf = GTFModel{};
+            load(archive.path, true);
+            private_image = true;
+            return;
+        }
+        gtf.load_gtf(gtf_path, genome);
 
         const uint32_t N_SHARDS = (n_bkts >= 16) ? 16U : 1U;
         const uint32_t bkts_per_shard = std::max<uint32_t>(1U, n_bkts / N_SHARDS);
@@ -2598,10 +2631,7 @@ public:
         return junc_in_bucket(km, junc_bkt[b], junc_bkt[b + 1]);
     }
 
-    // VER4 64-Byte-Aligned Zero-Copy mmap Binary Format (backward-compatible VER3 load!)
-    void save(const std::string& path) const {
-        std::ofstream os(path, std::ios::binary);
-        if (!os) throw std::runtime_error("Cannot open index for write: " + path);
+    void write_header(std::ostream& os, const std::array<uint64_t, 15>* entries = nullptr) const {
         uint32_t magic = 0x56455236U; // "VER6"
         uint8_t flags = use_64bit_pos ? 1 : 0;
         os.write(reinterpret_cast<const char*>(&magic), 4);
@@ -2631,7 +2661,7 @@ public:
         os.write(reinterpret_cast<const char*>(&junc_bkt_mask), 4);
         os.write(reinterpret_cast<const char*>(&gtf.mean_annot_junc_bits), 8);
 
-        // GTF metadata
+        // GTF metadata (preserves VER6 bit-1 is_ori_wrap and circular exon coordinates)
         gtf.write_bin(os);
 
         // Record sizes of all 15 aligned zero-copy mmap arrays
@@ -2642,43 +2672,69 @@ public:
             junc_bkt.size(), junc_keys.size(), junc_off.size(), junc_vals.size(),
             hv_keys.size(), hv_off.size(), use_64bit_pos ? hv_pos64.size() : hv_pos32.size()
         };
-        os.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
+        os.write(reinterpret_cast<const char*>(entries ? entries->data() : sizes), sizeof(sizes));
+    }
 
-        // Pad to 64-byte alignment boundary for zero-copy mmap!
-        auto pad64 = [&]() {
-            uint64_t pos = static_cast<uint64_t>(os.tellp());
-            uint64_t rem = pos & 63ULL;
-            if (rem != 0) {
-                char zeros[64] = {0};
-                os.write(zeros, 64 - rem);
-            }
-        };
-        auto write_arr = [&](const auto& view) {
-            pad64();
-            if (view.size()) os.write(reinterpret_cast<const char*>(view.data()), view.size() * sizeof(view[0]));
-        };
-        write_arr(genome.bits);
-        write_arr(bucket_start);
-        write_arr(fp_arr);
-        write_arr(post_off);
-        if (use_64bit_pos) write_arr(postings64); else write_arr(postings32);
-        write_arr(l2_keys);
-        write_arr(l2_off);
-        write_arr(l2_vals);
-        write_arr(junc_bkt);
-        write_arr(junc_keys);
-        write_arr(junc_off);
-        write_arr(junc_vals);
-        write_arr(hv_keys);
-        write_arr(hv_off);
-        if (use_64bit_pos) write_arr(hv_pos64); else write_arr(hv_pos32);
+    bool packed_layout() const {
+        return is_ver6 && !use_64bit_pos && k == 16 && s == 8 && t == 4 &&
+               genome.total_len <= UINT32_MAX && size_t(bkt_mask) + 1 >= index_stream::PARTS;
+    }
 
+    void save(const std::string& path) const {
+        std::ofstream os(path, std::ios::binary);
+        if (!os) throw std::runtime_error("Cannot open index for write: " + path);
+        if (private_image) {
+            index_stream::Output{os}.mapped_pages(packed_base, packed_size);
+            os.close();
+            if (!os) throw std::runtime_error("Cannot write compact reference: " + path);
+            return;
+        }
+        const bool packed = packed_layout();
+        if (packed) {
+            std::ostringstream prefix(std::ios::binary);
+            write_header(prefix);
+            if (!prefix) throw std::runtime_error("Cannot serialize reference metadata");
+            index_stream::Output{os}.encode(*this, std::move(prefix).str());
+        } else {
+            write_header(os);
+            auto pad64 = [&]() {
+                uint64_t pos = static_cast<uint64_t>(os.tellp());
+                uint64_t rem = pos & 63ULL;
+                if (rem != 0) {
+                    char zeros[64] = {0};
+                    os.write(zeros, 64 - rem);
+                }
+            };
+            auto write_arr = [&](const auto& view) {
+                pad64();
+                if (view.size()) os.write(reinterpret_cast<const char*>(view.data()), view.size() * sizeof(view[0]));
+            };
+            write_arr(genome.bits);
+            write_arr(bucket_start);
+            write_arr(fp_arr);
+            write_arr(post_off);
+            if (use_64bit_pos) write_arr(postings64); else write_arr(postings32);
+            write_arr(l2_keys);
+            write_arr(l2_off);
+            write_arr(l2_vals);
+            write_arr(junc_bkt);
+            write_arr(junc_keys);
+            write_arr(junc_off);
+            write_arr(junc_vals);
+            write_arr(hv_keys);
+            write_arr(hv_off);
+            if (use_64bit_pos) write_arr(hv_pos64); else write_arr(hv_pos32);
+        }
+        seal(os, path);
+    }
+
+    static void seal(std::ofstream& os, const std::string& path) {
         uint32_t trailer = 0x56455245U; // "VERE"
         os.write(reinterpret_cast<const char*>(&trailer), 4);
         if (!os.good()) throw std::runtime_error("I/O error writing VERNIER index: " + path);
         os.flush();
         os.close();
-        // Compute & append 64-bit order-sensitive position-mixed word checksum over every byte (100% single-bit-flip detection, ~0.2 s!)
+        // Compute & append 64-bit order-sensitive position-mixed word checksum over every byte
         std::ifstream cs_in(path, std::ios::binary);
         uint64_t csum = 0xcbf29ce484222325ULL;
         std::vector<uint8_t> cbuf(1 << 22);
@@ -2785,7 +2841,7 @@ public:
         build_frequent(keys, starts, p32, p64, nt);
     }
 
-    void load(const std::string& path) {
+    void load(const std::string& path, bool streaming = false) {
         unmap_backing();
         struct FdGuard {
             int fd = -1;
@@ -2804,7 +2860,7 @@ public:
         mmap_base = mapped; mmap_size = fsz;
 
         const uint8_t* base = static_cast<const uint8_t*>(mapped);
-        bool legacy = false;
+        bool legacy = false, packed = false;
         // Check format magic before checksumming multi-GB file so legacy VER3/VER4 fail immediately with clear guidance
         {
             uint32_t hdr_magic = 0;
@@ -2814,7 +2870,8 @@ public:
                 throw std::runtime_error("Incompatible VERNIER index format (VER3 or VER4); this version requires VER5 or VER6 -- rebuild with 'vernier index'");
             }
             legacy = hdr_magic == 0x56455235U;
-            if (!legacy && hdr_magic != 0x56455236U) {
+            packed = hdr_magic == index_stream::MAGIC;
+            if (!packed && !legacy && hdr_magic != 0x56455236U) {
                 unmap_backing();
                 throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER5 or VER6)");
             }
@@ -2844,7 +2901,16 @@ public:
             throw std::runtime_error("Corrupt VERNIER index (checksum mismatch): " + path);
         }
 
-        std::ifstream is(path, std::ios::binary);
+        std::unique_ptr<index_stream::Decoder> decoder;
+        std::istringstream embedded;
+        std::ifstream file;
+        if (packed) {
+            try {
+                decoder = std::make_unique<index_stream::Decoder>(fg.fd, base, payload_end, genome);
+                embedded.str(std::move(decoder->header));
+            } catch (...) { unmap_backing(); throw; }
+        } else file.open(path, std::ios::binary);
+        std::istream& is = packed ? static_cast<std::istream&>(embedded) : static_cast<std::istream&>(file);
         uint32_t magic = 0; uint8_t flags = 0;
         if (!is.read(reinterpret_cast<char*>(&magic), 4)) {
             unmap_backing(); throw std::runtime_error("Invalid or truncated VERNIER index header");
@@ -2912,8 +2978,25 @@ public:
         const size_t n_arr = legacy ? 12 : 15;
         if (!is.read(reinterpret_cast<char*>(sizes), n_arr * sizeof(uint64_t))) { unmap_backing(); throw std::runtime_error("Truncated array sizes"); }
         size_t off = static_cast<size_t>(is.tellg());
-        is.close();
-
+        if (packed) {
+            try {
+                const auto& desc = decoder->plan.meta;
+                if (off != desc.header_bytes || use_64bit_pos || bkt_mask != desc.bucket_mask ||
+                    k != 16 || s != 8 || t != 4 || !std::equal(desc.entries.begin(), desc.entries.end(), sizes))
+                    throw std::runtime_error("Inconsistent packed metadata");
+                genome.bits.bind_ext(decoder->dna, sizes[0]);
+                release_resident();
+                if (streaming) decoder->check_genome(); else decoder->materialize();
+                void* table_base = mmap(nullptr, decoder->table_size, PROT_READ, MAP_SHARED, decoder->out, 0);
+                if (table_base == MAP_FAILED) throw std::runtime_error("Cannot map temporary lookup tables");
+                packed_base = mmap_base; packed_size = mmap_size;
+                mmap_base = table_base; mmap_size = decoder->table_size;
+                ::close(fg.fd); fg.fd = decoder->take();
+                if (streaming) tape = std::move(decoder); else decoder.reset();
+                base = static_cast<const uint8_t*>(mmap_base);
+                off = 0; payload_end = mmap_size;
+            } catch (...) { unmap_backing(); throw; }
+        }
         auto align64 = [](size_t o) -> size_t { return (o + 63ULL) & ~63ULL; };
         auto bind_t = [&]<typename T>(ArrayView<T>& view, uint64_t n) {
             off = align64(off);
@@ -2924,7 +3007,7 @@ public:
             view.bind_ext(reinterpret_cast<const T*>(base + off), static_cast<size_t>(n));
             off += bytes;
         };
-        bind_t(genome.bits, sizes[0]);
+        if (!packed) bind_t(genome.bits, sizes[0]);
         bind_t(bucket_start, sizes[1]);
         bind_t(fp_arr, sizes[2]);
         bind_t(post_off, sizes[3]);

@@ -1320,12 +1320,13 @@ void* vernier_create() { return new VernierHandle(); }
 void vernier_destroy(void* h) { delete static_cast<VernierHandle*>(h); }
 
 int vernier_build(void* h, const char* fasta, const char* gtf, int n_threads) {
-    try { static_cast<VernierHandle*>(h)->idx.build(fasta, gtf, n_threads); return 0; }
+    vernier_pin_glibc_mmap_threshold();
+    try { static_cast<VernierHandle*>(h)->idx.build(fasta, gtf, n_threads, true); return 0; }
     catch (const std::exception& e) { std::cerr << "[VERNIER ERROR] " << e.what() << std::endl; return -1; }
 }
 
 int vernier_save(void* h, const char* path) {
-    try { static_cast<VernierHandle*>(h)->idx.save(path); return 0; }
+    try { auto& idx = static_cast<VernierHandle*>(h)->idx; if (!idx.private_image) idx.dense(); idx.save(path); return 0; }
     catch (const std::exception& e) { std::cerr << "[VERNIER ERROR] " << e.what() << std::endl; return -1; }
 }
 
@@ -1405,7 +1406,7 @@ int vernier_export_gene_meta(void* h, const char* out_genes_tsv, const char* out
     } catch (...) { return -1; }
 }
 
-void vernier_get_gpu_ptrs(
+int vernier_get_gpu_ptrs(
     void* h,
     const uint64_t** bits_ptr, uint64_t* bits_len,
     const uint32_t** bkt_ptr, uint64_t* bkt_len,
@@ -1416,30 +1417,51 @@ void vernier_get_gpu_ptrs(
     int* use_64bit_out
 ) {
     auto* vh = static_cast<VernierHandle*>(h);
-    auto& idx = vh->idx;
-    *bits_ptr = idx.genome.bits.data(); *bits_len = idx.genome.bits.size();
-    *bkt_ptr = idx.bucket_start.data(); *bkt_len = idx.bucket_start.size();
-    *fp_ptr = idx.fp_arr.data(); *fp_len = idx.fp_arr.size();
-    *poff_ptr = idx.post_off.data(); *poff_len = idx.post_off.size();
-    *post_ptr = idx.postings32.data(); *post_len = idx.postings32.size();
-    *k_out = idx.k; *s_out = idx.s; *t_out = idx.t; *bkt_mask_out = idx.bkt_mask;
-    if (use_64bit_out) *use_64bit_out = idx.use_64bit_pos ? 1 : 0;
+    try {
+        vh->idx.dense();
+        auto& idx = vh->idx;
+        *bits_ptr = idx.genome.bits.data(); *bits_len = idx.genome.bits.size();
+        *bkt_ptr = idx.bucket_start.data(); *bkt_len = idx.bucket_start.size();
+        *fp_ptr = idx.fp_arr.data(); *fp_len = idx.fp_arr.size();
+        *poff_ptr = idx.post_off.data(); *poff_len = idx.post_off.size();
+        *post_ptr = idx.postings32.data(); *post_len = idx.postings32.size();
+        *k_out = idx.k; *s_out = idx.s; *t_out = idx.t; *bkt_mask_out = idx.bkt_mask;
+        if (use_64bit_out) *use_64bit_out = idx.use_64bit_pos ? 1 : 0;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[VERNIER ERROR] " << e.what() << std::endl;
+        *bits_ptr = nullptr; *bits_len = 0; *bkt_ptr = nullptr; *bkt_len = 0;
+        *fp_ptr = nullptr; *fp_len = 0; *poff_ptr = nullptr; *poff_len = 0;
+        *post_ptr = nullptr; *post_len = 0;
+        *k_out = 0; *s_out = 0; *t_out = 0; *bkt_mask_out = 0;
+        if (use_64bit_out) *use_64bit_out = 0;
+        return -1;
+    }
 }
 
-void vernier_cpu_lookup_kmers(void* h, const uint64_t* kmers, uint64_t n, uint32_t* po_out, uint32_t* cnt_out) {
+int vernier_cpu_lookup_kmers(void* h, const uint64_t* kmers, uint64_t n, uint32_t* po_out, uint32_t* cnt_out) {
     auto* vh = static_cast<VernierHandle*>(h);
-    const auto& idx = vh->idx;
-    #pragma omp parallel for schedule(static)
-    for (uint64_t i = 0; i < n; ++i) {
-        uint32_t po = 0, cnt = 0;
-        if (idx.lookup(kmers[i], po, cnt)) { po_out[i] = po; cnt_out[i] = cnt; }
-        else { po_out[i] = 0xFFFFFFFFU; cnt_out[i] = 0; }
+    try {
+        vh->idx.dense();
+        const auto& idx = vh->idx;
+        #pragma omp parallel for schedule(static)
+        for (uint64_t i = 0; i < n; ++i) {
+            uint32_t po = 0, cnt = 0;
+            if (idx.lookup(kmers[i], po, cnt)) { po_out[i] = po; cnt_out[i] = cnt; }
+            else { po_out[i] = 0xFFFFFFFFU; cnt_out[i] = 0; }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[VERNIER ERROR] " << e.what() << std::endl;
+        for (uint64_t i = 0; i < n; ++i) { po_out[i] = 0xFFFFFFFFU; cnt_out[i] = 0; }
+        return -1;
     }
 }
 
 double vernier_probe_fastq_mappability(void* h, const char* fq_path, int max_reads) {
     try {
         auto* vh = static_cast<VernierHandle*>(h);
+    vh->idx.dense();
         const auto& idx = vh->idx;
         GzFastqReader fr(fq_path);
         std::vector<std::string> seqs; seqs.reserve(max_reads);
@@ -1518,6 +1540,7 @@ const char* vernier_align_fastq(
 ) {
     auto* vh = static_cast<VernierHandle*>(h);
     try {
+        vh->idx.dense();
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) throw std::runtime_error("VERNIER index is not loaded or built");
         int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
@@ -1786,6 +1809,7 @@ const char* vernier_map_and_quantify_long(
 ) {
     auto* vh = static_cast<VernierHandle*>(h);
     try {
+        vh->idx.dense();
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) throw std::runtime_error("VERNIER index is not loaded or built");
         int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
@@ -2295,6 +2319,7 @@ int vernier_probe_fastqs(
 const char* vernier_index_signature(void* h) {
     auto* vh = static_cast<VernierHandle*>(h);
     try {
+        vh->idx.dense();
         if (vh->idx.genome.total_len == 0 || vh->idx.bucket_start.size() < 2) {
             throw std::runtime_error("VERNIER index is not loaded or built");
         }
@@ -2331,6 +2356,7 @@ const char* vernier_map_and_quantify_paired_ex(
 ) {
     auto* vh = static_cast<VernierHandle*>(h);
     try {
+        vh->idx.dense();
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) {
             throw std::runtime_error("VERNIER index is not loaded or built");
@@ -3504,6 +3530,7 @@ const char* vernier_merge_shards(
 ) {
     auto* vh = static_cast<VernierHandle*>(h);
     try {
+        vh->idx.dense();
         const auto& idx = vh->idx;
         if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2) {
             throw std::runtime_error("VERNIER index is not loaded or built");

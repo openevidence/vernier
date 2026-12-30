@@ -96,17 +96,23 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
     if raw_size < 0:
         raise PbxError(f"Negative unpacked block size {raw_size}")
     if codec == CODEC_NONE:
+        if raw_size != len(data):
+            raise PbxError(f"Raw block length {len(data)} != directory size {raw_size}")
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
+        if raw_size > 1032 * len(data):
+            raise PbxError(f"Declared deflate raw size {raw_size} exceeds RFC-1951 1032x ceiling for {len(data)} compressed bytes")
         try:
             out = zlib.decompress(data, -15, raw_size or 1)
         except zlib.error as exc:
             raise PbxError(f"Invalid deflate-raw block: {exc}") from exc
     elif codec == CODEC_ZSTD:
+        if raw_size > 32768 * len(data):
+            raise PbxError(f"Declared zstd raw size {raw_size} exceeds RFC-8878 32768x ceiling for {len(data)} compressed bytes")
         out = None
         try:
             from compression import zstd as _py_zstd
-            out = _py_zstd.decompress(data)
+            out = _py_zstd.decompress(data, max_length=raw_size)
         except Exception:
             pass
         if out is None:
@@ -282,7 +288,15 @@ class _HttpRangeSource:
 
 
 
-def _validate_shard_table(t: dict[str, Any], expected_rows: int, label: str) -> tuple[list[int], int]:
+def _validate_shard_table(
+    t: dict[str, Any],
+    expected_rows: int,
+    label: str,
+    *,
+    other_dim: int,
+    data_offset: int,
+    file_length: int,
+) -> tuple[list[int], int]:
     if not isinstance(t, dict):
         raise PbxError(f"{label} table must be a dict")
     starts_raw = t.get("start")
@@ -292,16 +306,52 @@ def _validate_shard_table(t: dict[str, Any], expected_rows: int, label: str) -> 
     if starts[0] != 0 or starts[-1] != expected_rows:
         raise PbxError(f"{label} table start boundaries [{starts[0]}, {starts[-1]}] do not partition [0, {expected_rows}]")
     n_shards = len(starts) - 1
-    for i in range(n_shards):
-        if starts[i + 1] < starts[i]:
-            raise PbxError(f"{label} {i} range [{starts[i]}, {starts[i + 1]}) is decreasing")
+    if expected_rows > 0 and n_shards > expected_rows:
+        raise PbxError(f"{label} table has {n_shards} shards for {expected_rows} rows")
     for field in ("offset", "size", "raw", "values", "crc"):
         arr = t.get(field)
         if not isinstance(arr, list) or len(arr) != n_shards:
             raise PbxError(f"{label} table field {field!r} length mismatch (expected {n_shards})")
-    for i, v in enumerate(t["values"]):
-        if int(v) < 0:
-            raise PbxError(f"{label} {i} has negative nnz {v}")
+    width = int(t.get("index_width", 0))
+    if width not in (2, 4):
+        raise PbxError(f"{label} invalid index_width={width}")
+    codec = int(t.get("codec", -1))
+    if codec not in (CODEC_NONE, CODEC_ZSTD, CODEC_DEFLATE):
+        raise PbxError(f"{label} unsupported codec={codec}")
+    max_payload = max(0, int(file_length) - int(data_offset))
+    total_raw = 0
+    for i in range(n_shards):
+        rows_i = int(starts[i + 1]) - int(starts[i])
+        if rows_i <= 0:
+            raise PbxError(f"{label} {i} range [{starts[i]}, {starts[i + 1]}) must be strictly increasing")
+        off_i = int(t["offset"][i])
+        comp_i = int(t["size"][i])
+        raw_i = int(t["raw"][i])
+        nnz_i = int(t["values"][i])
+        if off_i < 0 or comp_i < 0 or raw_i < 0 or nnz_i < 0:
+            raise PbxError(f"{label} {i} negative offset/size/raw/values ({off_i}, {comp_i}, {raw_i}, {nnz_i})")
+        if off_i + comp_i > max_payload:
+            raise PbxError(f"{label} {i} byte range [{data_offset + off_i}:{data_offset + off_i + comp_i}] exceeds file length {file_length}")
+        # Exact wire-layout lower bound: 4*rows sizes + nnz*(width+1) gaps/codes must fit in raw_i
+        if 4 * rows_i + nnz_i * (width + 1) > raw_i:
+            raise PbxError(f"{label} {i} declared nnz={nnz_i} exceeds raw byte length {raw_i}")
+        if nnz_i > rows_i * other_dim:
+            raise PbxError(f"{label} {i} declared nnz={nnz_i} exceeds matrix capacity {rows_i}*{other_dim}")
+        # Proven RFC-1951 deflate maximum expansion ceiling is 1,032:1 (raw_i <= 1032 * comp_i)
+        if codec == CODEC_DEFLATE and raw_i > 1032 * comp_i:
+            raise PbxError(f"{label} {i} raw size {raw_i} exceeds RFC-1951 1032x deflate ceiling for {comp_i} compressed bytes")
+        # Proven RFC-8878 section 3.1.1.2.2 Zstandard block expansion ceiling is 32,768:1 (128 KiB / 4 B)
+        if codec == CODEC_ZSTD and raw_i > 32768 * comp_i:
+            raise PbxError(f"{label} {i} raw size {raw_i} exceeds RFC-8878 32768x zstd ceiling for {comp_i} compressed bytes")
+        if codec == CODEC_NONE and raw_i != comp_i:
+            raise PbxError(f"{label} {i} raw codec size mismatch ({raw_i} != {comp_i})")
+        total_raw += raw_i
+    if codec == CODEC_DEFLATE and total_raw > 1032 * max_payload:
+        raise PbxError(f"{label} total raw size {total_raw} exceeds RFC-1951 1032x payload ceiling ({max_payload} bytes)")
+    if codec == CODEC_ZSTD and total_raw > 32768 * max_payload:
+        raise PbxError(f"{label} total raw size {total_raw} exceeds RFC-8878 32768x zstd payload ceiling ({max_payload} bytes)")
+    if codec == CODEC_NONE and total_raw > max_payload:
+        raise PbxError(f"{label} total raw size {total_raw} exceeds file payload ({max_payload} bytes)")
     return starts, n_shards
 
 class PbxReader:
@@ -445,7 +495,7 @@ class PbxReader:
         if not c or "cells" not in c:
             return
         t = c["cells"]
-        starts, n_shards = _validate_shard_table(t, self.n_cells, "Cell chunk")
+        starts, n_shards = _validate_shard_table(t, self.n_cells, "Cell chunk", other_dim=self.n_genes, data_offset=self.data_offset, file_length=self.file_length)
         width = int(t["index_width"])
         codec = int(t["codec"])
         for i in range(n_shards):
@@ -468,6 +518,14 @@ class PbxReader:
 
         c = self.directory.get("counts")
         if not c:
+            if self.n_cells > 0:
+                if "cell/barcode" in self.blocks:
+                    if len(self.barcodes()) != self.n_cells:
+                        raise PbxError("PBX cell/barcode length does not match header n_cells")
+                else:
+                    max_payload = max(1, int(self.file_length) - int(self.data_offset))
+                    if 4 * self.n_cells > 32768 * max_payload:
+                        raise PbxError(f"PBX empty-counts header n_cells={self.n_cells} exceeds file payload capacity")
             return sparse.csr_matrix((self.n_cells, self.n_genes), dtype=np.float32)
 
         t_cells = c.get("cells")
@@ -477,10 +535,28 @@ class PbxReader:
             and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
         )
         if can_use_cells:
-            _validate_shard_table(t_cells, self.n_cells, "Cell chunk")
+            _validate_shard_table(t_cells, self.n_cells, "Cell chunk", other_dim=self.n_genes, data_offset=self.data_offset, file_length=self.file_length)
             total_nnz = int(sum(int(v) for v in t_cells["values"]))
+            cell_codec = int(t_cells["codec"])
             indptr = np.empty(self.n_cells + 1, dtype=np.int64)
             indptr[0] = 0
+            if cell_codec == CODEC_ZSTD:
+                idx_parts: list[np.ndarray] = []
+                val_parts: list[np.ndarray] = []
+                pos = 0
+                for a, b, sub_ptr, sub_idx, sub_val in self.iter_cell_chunks():
+                    nnz = sub_val.size
+                    if pos + nnz > total_nnz:
+                        raise PbxError("Cell chunks exceeded declared total nnz")
+                    indptr[a + 1 : b + 1] = pos + sub_ptr[1:]
+                    idx_parts.append(sub_idx)
+                    val_parts.append(sub_val)
+                    pos += nnz
+                if pos != total_nnz:
+                    raise PbxError(f"Cell chunks decoded {pos} nonzeros != declared {total_nnz}")
+                indices = np.concatenate(idx_parts) if idx_parts else np.empty(0, dtype=np.int32)
+                data = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float32)
+                return sparse.csr_matrix((data, indices, indptr), shape=(self.n_cells, self.n_genes))
             indices = np.empty(total_nnz, dtype=np.int32)
             data = np.empty(total_nnz, dtype=np.float32)
             pos = 0
@@ -500,12 +576,38 @@ class PbxReader:
         t_genes = c.get("genes")
         if t_genes is None:
             raise PbxError("PBX counts has neither readable cell chunks nor gene shards")
-        starts, n_shards = _validate_shard_table(t_genes, self.n_genes, "Gene shard")
+        starts, n_shards = _validate_shard_table(t_genes, self.n_genes, "Gene shard", other_dim=self.n_cells, data_offset=self.data_offset, file_length=self.file_length)
         width = int(t_genes["index_width"])
         codec = int(t_genes["codec"])
+        if codec == CODEC_ZSTD and not _has_zstd():
+            raise PbxError("Reading Zstandard-compressed .pbx gene shards requires `zstandard` (or Python 3.14 `compression.zstd`)")
         total_nnz = int(sum(int(v) for v in t_genes["values"]))
         g_indptr = np.empty(self.n_genes + 1, dtype=np.int64)
         g_indptr[0] = 0
+        if codec == CODEC_ZSTD:
+            g_idx_parts: list[np.ndarray] = []
+            g_val_parts: list[np.ndarray] = []
+            pos = 0
+            for i in range(n_shards):
+                a, b = int(starts[i]), int(starts[i + 1])
+                if a < 0 or b < a or b > self.n_genes:
+                    raise PbxError(f"Gene shard {i} range [{a}, {b}) out of bounds for {self.n_genes}")
+                packed = self._fetch(self.data_offset + int(t_genes["offset"][i]), int(t_genes["size"][i]))
+                if (zlib.crc32(packed) & 0xFFFFFFFF) != int(t_genes["crc"][i]):
+                    raise PbxError(f"CRC-32 mismatch on gene shard {i}")
+                raw = _decompress(packed, codec, int(t_genes["raw"][i]))
+                sizes, idx, vals = _decode_shard(raw, b - a, int(t_genes["values"][i]), width, self._lut, axis_limit=self.n_cells)
+                nnz = vals.size
+                np.cumsum(sizes, dtype=np.int64, out=g_indptr[a + 1 : b + 1])
+                g_indptr[a + 1 : b + 1] += pos
+                g_idx_parts.append(idx.astype(np.int32, copy=False))
+                g_val_parts.append(vals)
+                pos += nnz
+            if pos != total_nnz:
+                raise PbxError(f"Gene shards decoded {pos} nonzeros != declared {total_nnz}")
+            g_indices = np.concatenate(g_idx_parts) if g_idx_parts else np.empty(0, dtype=np.int32)
+            g_data = np.concatenate(g_val_parts) if g_val_parts else np.empty(0, dtype=np.float32)
+            return sparse.csc_matrix((g_data, g_indices, g_indptr), shape=(self.n_cells, self.n_genes)).tocsr()
         g_indices = np.empty(total_nnz, dtype=np.int32)
         g_data = np.empty(total_nnz, dtype=np.float32)
         pos = 0

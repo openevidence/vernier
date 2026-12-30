@@ -3,6 +3,7 @@
 // reference positions to bring into memory. A mark is only a caching hint. All
 // keys, including a shuffled read's seeds, still see the complete index.
 #include "vernier_team.hpp"
+#include "vernier_index_io.hpp"
 #include <array>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -22,20 +23,6 @@
 #include <unistd.h>
 
 namespace vernier {
-
-// The same transfer size as the writer's integrity pass. All reads are from the
-// open index, never from a pathname that could have been replaced since load.
-inline constexpr size_t INDEX_BUFFER_BYTES = 1U << 22;
-inline bool index_read(int fd, size_t at, void* dst, size_t n) noexcept {
-    auto* p = static_cast<uint8_t*>(dst);
-    while (n) {
-        const ssize_t got = ::pread(fd, p, n, static_cast<off_t>(at));
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) return false;
-        n -= size_t(got); at += size_t(got); p += got;
-    }
-    return true;
-}
 
 // A list can refer directly to either on-disk coordinate type or to a
 // compact array in RAM. Read only the requested bytes, even at the end of

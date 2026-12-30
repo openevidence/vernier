@@ -11,6 +11,7 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 ## Why VERNIER?
 
 - **No chemistry flags or barcode whitelists.** VERNIER infers cell-barcode and UMI positions, read orientation, stagger, split-pool linkers, and long-read adapters directly from the reads.
+- **Direct compact genome indexing in 1.1–1.2 GiB of RAM (`VER7`).** Building a full human (`GRCh38`) or mouse (`GRCm39`) whole-genome index peaks at 1.1–1.2 GiB of RAM (down from 4.5–5.1 GiB) and writes a 734–841 MiB `.vidx` file (3.8× smaller) while preserving identical mapping and counts.
 - **Whole-genome splice-aware mapping in about 2 GiB of RAM.** VERNIER maps short and long reads (50 bp to 15 kb) to full human or mouse genomes using 15 to 17 times less peak memory than `STARsolo`, so whole-genome mapping runs comfortably on a laptop.
 - **Deterministic cell calling and `.pbx` support.** VERNIER separates real cells from ambient droplets with a deterministic joint size-and-expression model, and it reads and writes zero-dependency `.pbx` files alongside `.h5ad`.
 - **Ambient-preserving output.** Every barcode stays in the unfiltered `AnnData` matrix with `p_cell` probabilities and separate `spliced`, `unspliced`, and `ambiguous` count layers that sum to the total count.
@@ -73,15 +74,17 @@ VERNIER runs in one C++20 native engine with Python bindings. First, it samples 
 - **Small, low-UMI cell types:** The default `p_cell >= 0.5` cutoff is conservative on small cells such as neutrophils (400–800 UMIs). If your tissue contains low-UMI populations, you can filter `adata.obs["p_cell"] >= 0.1` on the returned unfiltered matrix.
 - **Broader random negative controls:** Across a large bank of synthetic cell-free controls, 3 of 898 controls produced false calls.
 - **No-UMI paired-end libraries:** By default, VERNIER refuses paired-end libraries with no UMI so that scATAC-seq files are not misrouted. Pass `--allow-unbarcoded` for no-UMI plate protocols such as Smart-seq2.
+- **Compact `VER7` index load time and scratch space:** Loading a compact `VER7` human or mouse `.vidx` file materializes its lookup tables in about 5–25 seconds using temporary scratch space in `VERNIER_TMPDIR` (or `TMPDIR`); legacy `VER6` indexes remain supported and load directly.
 - **Audited internal constants:** VERNIER has no user tuning knobs, though fixed internal constants remain in the engine. Their full inventory and complete version history live in [CHANGELOG.md](CHANGELOG.md).
 
 ## Citation
 
 ```bibtex
-@software{tarashansky2026vernier,
+@software{vernier2026,
   author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier},
+  title   = {VERNIER: Universal zero-configuration single-cell read mapping and quantification},
   year    = {2026},
+  version = {1.0.0},
   url     = {https://github.com/openevidence/vernier},
   note    = {Corresponding author: OpenEvidence}
 }

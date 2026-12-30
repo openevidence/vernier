@@ -140,6 +140,7 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64,
         ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
     ]
+    lib.vernier_cpu_lookup_kmers.restype = ctypes.c_int
     lib.vernier_get_gpu_ptrs.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.POINTER(ctypes.c_uint64)), ctypes.POINTER(ctypes.c_uint64),
@@ -150,6 +151,7 @@ def get_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
     ]
+    lib.vernier_get_gpu_ptrs.restype = ctypes.c_int
     lib.vernier_read_layout.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     lib.vernier_read_layout.restype = ctypes.c_void_p
     lib.vernier_free_cstr.argtypes = [ctypes.c_void_p]
@@ -279,7 +281,7 @@ class NativeIndex:
         bits_n, bkt_n, fp_n, poff_n, post_n = (ctypes.c_uint64() for _ in range(5))
         k_o, s_o, t_o, u64_o = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
         bkt_m = ctypes.c_uint32()
-        self._lib.vernier_get_gpu_ptrs(
+        rc = self._lib.vernier_get_gpu_ptrs(
             self._h,
             ctypes.byref(bits_p), ctypes.byref(bits_n),
             ctypes.byref(bkt_p), ctypes.byref(bkt_n),
@@ -288,6 +290,8 @@ class NativeIndex:
             ctypes.byref(post_p), ctypes.byref(post_n),
             ctypes.byref(k_o), ctypes.byref(s_o), ctypes.byref(t_o), ctypes.byref(bkt_m), ctypes.byref(u64_o),
         )
+        if rc != 0:
+            raise RuntimeError("Failed to materialize VERNIER index lookup tables")
         if u64_o.value != 0:
             raise NotImplementedError("GPU syncmer lookup currently requires a 32-bit coordinate index (<= 4.29 Gbp).")
         return {
@@ -300,17 +304,19 @@ class NativeIndex:
         }
 
     def cpu_lookup_kmers(self, kmers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        arr = np.ascontiguousarray(kmers, dtype=np.uint64)
+        arr = np.require(kmers, dtype=np.uint64, requirements=["C", "A"])
         n = arr.shape[0]
         po = np.empty(n, dtype=np.uint32)
         cnt = np.empty(n, dtype=np.uint32)
-        self._lib.vernier_cpu_lookup_kmers(
+        rc = self._lib.vernier_cpu_lookup_kmers(
             self._h,
             arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
             ctypes.c_uint64(n),
             po.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
             cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
         )
+        if rc != 0:
+            raise RuntimeError("Failed to materialize VERNIER index lookup tables")
         return po, cnt
 
     def align_fastq(
@@ -692,7 +698,7 @@ def call_cells_native(X_csr, error: float = 0.01, n_threads: int = 0, obs_names=
     fn = get_lib().vernier_call_cells
     fn.argtypes = [ctypes.c_int64, ctypes.c_int64, i64, i32, f32, ctypes.c_double, ctypes.c_int, ctypes.c_char_p, f32]
     fn.restype = ctypes.c_int64
-    ptr, idx, val = (np.ascontiguousarray(a, dtype=t) for a, t in ((X.indptr, np.int64), (X.indices, np.int32), (X.data, np.float32)))
+    ptr, idx, val = (np.require(a, dtype=t, requirements=["C", "A"]) for a, t in ((X.indptr, np.int64), (X.indices, np.int32), (X.data, np.float32)))
     threads = int(n_threads) if int(n_threads) > 0 else max(1, min(32, os.cpu_count() or 1))
     if fn(n_obs, n_features, ptr.ctypes.data_as(i64), idx.ctypes.data_as(i32), val.ctypes.data_as(f32), float(error), threads, names, out.ctypes.data_as(f32)) < 0:
         raise ValueError("the cell caller refused this matrix (the reason is on standard error)")

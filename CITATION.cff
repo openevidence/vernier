@@ -1,11 +1,7 @@
 cff-version: 1.2.0
-message: "If you use VERNIER in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
-title: "VERNIER: Universal Zero-Tuning-Knob Single-Cell Read Mapper and Quantifier"
+title: "VERNIER: Universal Zero-Configuration Single-Cell Read Mapping and Quantification"
+message: "If you use VERNIER in your research, please cite it as below."
 type: software
-version: "0.9.14"
-date-released: "2026-12-28"
-license: MIT
-repository-code: "https://github.com/openevidence/vernier"
 authors:
   - family-names: Tarashansky
     given-names: Alexander
@@ -13,10 +9,7 @@ authors:
   - name: OpenEvidence
 contact:
   - name: OpenEvidence
-    website: "https://www.openevidence.com"
-keywords:
-  - single-cell RNA-seq
-  - splice-aware read alignment
-  - blind chemistry detection
-  - UMI quantification
-  - long-read transcriptomics
+repository-code: "https://github.com/openevidence/vernier"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-29"
