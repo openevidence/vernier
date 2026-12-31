@@ -230,18 +230,18 @@ def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
     return tag, umi_len, spacer
 
 
-def infer_chemistry(fastq_paths: Sequence[str | Path | Sequence[str | Path]], max_reads: int = 160000) -> ChemistrySpec:
+def infer_chemistry(fastq_paths: Sequence[str | Path | Sequence[str | Path]], max_reads: int = 160000, n_threads: int = 0) -> ChemistrySpec:
     """The layout of a library: one path (long or single reads, or a local .sra), or two paths (or two lists of lanes) of read pairs."""
     lists = [[str(p) for p in item] if isinstance(item, (list, tuple)) else [str(item)] for item in fastq_paths]
     if not (1 <= len(lists) <= 2):
         raise ValueError(f"Expected 1 or 2 FASTQ streams, got {len(lists)}")
-    stats, streams = probe_fastqs_native(lists[0], lists[1] if len(lists) == 2 else None, max_reads=max_reads, need_pilot=False)
+    stats, streams = probe_fastqs_native(lists[0], lists[1] if len(lists) == 2 else None, max_reads=max_reads, n_threads=n_threads, need_pilot=False)
     if not stats.get("ok", False):
         raise RuntimeError(stats.get("error") or f"Could not read {lists[0][0]}")
-    return infer_chemistry_from_streams(streams, layout=stats.get("layout"), archive=bool(stats.get("is_sra")))
+    return infer_chemistry_from_streams(streams, layout=stats.get("layout"), archive=bool(stats.get("is_sra")), n_threads=n_threads)
 
 
-def infer_chemistry_from_streams(streams: Sequence[Sequence[str]], *, layout: dict | None = None, archive: bool = False) -> ChemistrySpec:
+def infer_chemistry_from_streams(streams: Sequence[Sequence[str]], *, layout: dict | None = None, archive: bool = False, n_threads: int = 0) -> ChemistrySpec:
     """The layout of a library from a pilot of its reads: one list of single reads, or two lists of mates.
 
     `layout` is what `probe_fastqs_native` found in the same reads (if it names a cell, no reads are needed), and `archive` says
@@ -256,7 +256,7 @@ def infer_chemistry_from_streams(streams: Sequence[Sequence[str]], *, layout: di
             return _long_read_layout(streams[0])
         return _smartseq3(streams) or ChemistrySpec(mode="single_end_no_cb", cdna_stream=0, pilot_reads=n)
 
-    lay = layout if layout is not None else read_layout_native(streams)
+    lay = layout if layout is not None else read_layout_native(streams, n_threads=n_threads)
     if lay["named"]:
         cb = 0 if lay["first"] else 1
         spans = [(int(a), int(b)) for a, b in lay["name"]]
@@ -292,7 +292,7 @@ def infer_chemistry_from_streams(streams: Sequence[Sequence[str]], *, layout: di
     if lay["tags"] or min(length) < MIN_INSERT:
         raise UnresolvedChemistryError(
             "VERNIER found no cell barcode (cb_len=0), and " + ("the inserts are short oligos: antibody tags or guides." if lay["tags"] else "one of the reads is too short to be a transcript's.")
-            + " Provide a declarative --seqspec YAML file or an explicit ChemistrySpec.",
+            + " Provide a declarative --seqspec YAML file, --layout-from a sibling run, or an explicit ChemistrySpec.",
             status="atac_or_short_tag_only" if lay["tags"] or max(length) < MIN_INSERT else "unresolved_chemistry", diagnostics={"read_lengths": length},
         )
     return ChemistrySpec(mode="paired_no_cb", cdna_stream="paired", pilot_reads=n)

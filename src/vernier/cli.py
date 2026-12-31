@@ -30,27 +30,28 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_idx = sub.add_parser("index", help="Build compact low-RAM splice-aware VERNIER index")
-    p_idx.add_argument("--fasta", required=True)
-    p_idx.add_argument("--gtf", required=True)
+    p_idx.add_argument("-g", "--fasta", required=True)
+    p_idx.add_argument("-a", "--gtf", required=True)
     p_idx.add_argument("-o", "--output", required=True)
     p_idx.add_argument("-t", "--threads", type=int, default=0)
 
     p_det = sub.add_parser("detect-chemistry", help="Auto-detect chemistry & barcode/UMI geometry from raw FASTQs")
-    p_det.add_argument("--index", default=None, help="Accepted for compatibility: the layout is read without an index")
+    p_det.add_argument("-x", "--index", default=None, help="Accepted for compatibility: the layout is read without an index")
+    p_det.add_argument("-t", "--threads", type=int, default=0)
     p_det.add_argument("--export-seqspec", default=None, help="Write detected chemistry to a seqspec YAML file")
     p_det.add_argument("fastqs", nargs="+")
 
     p_prb = sub.add_parser("probe", help="Fast zero-index streaming FASTQ preflight triage (exit 0=ok, 2=corrupt/empty, 3=non-droplet)")
     p_prb.add_argument("--max-reads", type=int, default=100000, help="Maximum reads/pairs to inspect before early stop (default: 100000)")
     p_prb.add_argument("--species-index", default=None, help="Optional LITTORAL species index for fast sampled species verification")
-    p_prb.add_argument("-t", "--threads", type=int, default=1, help="Threads for optional species verification (output is 1t==Nt deterministic)")
+    p_prb.add_argument("-t", "--threads", type=int, default=0, help="Threads (default: every core; the answer does not depend on it)")
     p_prb.add_argument("--json", action="store_true", help="Emit structured JSON output (always enabled for machine triage)")
-    p_prb.add_argument("--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
-    p_prb.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
+    p_prb.add_argument("-1", "--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
+    p_prb.add_argument("-2", "--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
     p_prb.add_argument("fastqs", nargs="*", help="Input FASTQ file(s), gzipped/plain, or `-` for stdin")
 
     p_map = sub.add_parser("map", help="Zero-flag splice-aware alignment and coupled per-cell quantification to AnnData (.h5ad) or raw shards (.vsh)")
-    p_map.add_argument("--index", required=True)
+    p_map.add_argument("-x", "--index", required=True)
     p_map.add_argument("-o", "--output", default=None, help="Output .h5ad path (required unless --emit-shards is set)")
     p_map.add_argument("-t", "--threads", type=int, default=0)
     p_map.add_argument("--strand", default="auto", choices=["auto", "forward", "reverse", "unstranded"])
@@ -63,8 +64,8 @@ def main(argv=None) -> int:
     p_map.add_argument("--export-seqspec", default=None, help="Write active/inferred chemistry to a seqspec YAML file")
     p_map.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification (or pass `--isoforms 1` with --emit-shards)")
     p_map.add_argument("--allow-unbarcoded", action="store_true", help="Explicitly allow unbarcoded bulk long-read quantification (otherwise unresolved long reads exit 3)")
-    p_map.add_argument("--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
-    p_map.add_argument("--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
+    p_map.add_argument("-1", "--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
+    p_map.add_argument("-2", "--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
     p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s) or local .sra archive")
 
     p_cc = sub.add_parser("call-cells", help="Run joint cell-vs-ambient calling on a .pbx file/URL or .h5ad count matrix")
@@ -73,7 +74,7 @@ def main(argv=None) -> int:
     p_cc.add_argument("--json", action="store_true", help="Print JSON summary of called cells")
 
     p_mrg = sub.add_parser("merge", help="Merge raw unfiltered .vsh shards and run global UMI dedup, EM quantification, and cell calling once")
-    p_mrg.add_argument("--index", required=True, help="VERNIER .vidx index used to generate the shards")
+    p_mrg.add_argument("-x", "--index", required=True, help="VERNIER .vidx index used to generate the shards")
     p_mrg.add_argument("-o", "--output", required=True, help="Output .h5ad path")
     p_mrg.add_argument("-t", "--threads", type=int, default=0)
     p_mrg.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification")
@@ -110,12 +111,21 @@ def main(argv=None) -> int:
         from .chemistry import UnresolvedChemistryError, infer_chemistry
         from .seqspec_io import export_seqspec
         try:
-            spec = infer_chemistry(args.fastqs)
+            spec = infer_chemistry(args.fastqs, n_threads=args.threads)
         except UnresolvedChemistryError as exc:
             print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
             return int(exc.exit_code)
         if args.export_seqspec:
-            export_seqspec(spec, args.fastqs, args.export_seqspec)
+            try:
+                export_seqspec(spec, args.fastqs, args.export_seqspec)
+            except NotImplementedError as exc:
+                print(json.dumps({
+                    "status": "seqspec_export_unsupported",
+                    "exit_code": 2,
+                    "error": str(exc),
+                    "layout": spec.to_dict(),
+                }, indent=2))
+                return 2
         print(json.dumps(spec.to_dict(), indent=2))
     elif args.cmd == "map":
         from .chemistry import UnresolvedChemistryError
@@ -141,7 +151,8 @@ def main(argv=None) -> int:
         try:
             import gc
             chem = Vernier.resolve_chemistry(
-                fq_arg, seqspec=args.seqspec, layout_from=args.layout_from, allow_unbarcoded=bool(args.allow_unbarcoded),
+                fq_arg, seqspec=args.seqspec, layout_from=args.layout_from,
+                allow_unbarcoded=bool(args.allow_unbarcoded), n_threads=args.threads,
             )
             gc.collect()
             v = Vernier.load_index(args.index, n_threads=args.threads)

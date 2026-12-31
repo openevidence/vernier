@@ -109,7 +109,9 @@ static constexpr uint32_t SHARD_FLAG_IS_SS3 = 1u << 0;
 static constexpr uint32_t SHARD_FLAG_COMPUTE_ISOFORMS = 1u << 1;
 static constexpr uint32_t SHARD_FLAG_HAS_SPOT_RANGE = 1u << 2;
 static constexpr uint32_t SHARD_FLAG_HAS_GENIC_Q8 = 1u << 3;
-static constexpr uint32_t SHARD_KNOWN_FLAGS = SHARD_FLAG_IS_SS3 | SHARD_FLAG_COMPUTE_ISOFORMS | SHARD_FLAG_HAS_SPOT_RANGE | SHARD_FLAG_HAS_GENIC_Q8;
+static constexpr uint32_t SHARD_FLAG_HAS_EXT_STATS = 1u << 4;
+static constexpr uint32_t SHARD_FLAG_HAS_GENIC_LOG2 = 1u << 5;
+static constexpr uint32_t SHARD_KNOWN_FLAGS = SHARD_FLAG_IS_SS3 | SHARD_FLAG_COMPUTE_ISOFORMS | SHARD_FLAG_HAS_SPOT_RANGE | SHARD_FLAG_HAS_GENIC_Q8 | SHARD_FLAG_HAS_EXT_STATS | SHARD_FLAG_HAS_GENIC_LOG2;
 
 struct ShardHeaderMeta {
     uint32_t version = VERNIER_SHARD_VERSION;
@@ -130,6 +132,9 @@ struct ShardHeaderMeta {
     uint64_t n_umi_reads = 0;
     uint64_t n_internal_reads = 0;
     int32_t inferred_strand = 0;
+    uint64_t linked_decoded = 0;
+    uint64_t intergenic_umi_reads = 0;
+    uint64_t intergenic_internal_reads = 0;
 };
 
 namespace detail {
@@ -267,7 +272,8 @@ static inline uint64_t stream_merge_accumulator(
     uint32_t expected_n_genes,
     uint32_t expected_n_txs,
     Sha256* hasher,
-    bool has_genic_q8 = false
+    bool has_genic_q8 = false,
+    bool is_genic_log2 = false
 ) {
     for (int b = 0; b < 4; ++b) dst.umi_base_cnt[b] += rd_pod<uint64_t>(fp, path, hasher);
     dst.umi_len_sum += rd_pod<uint64_t>(fp, path, hasher);
@@ -321,6 +327,11 @@ static inline uint64_t stream_merge_accumulator(
         gw.resize(wl);
         if (wl > 0) rd_exact(fp, gw.data(), wl, path, hasher);
         uint8_t gq8 = has_genic_q8 ? rd_pod<uint8_t>(fp, path, hasher) : uint8_t(255);
+        if (has_genic_q8 && !is_genic_log2 && gq8 > 0 && gq8 < 255) {
+            const double r_ig = double(255 - gq8) / double(gq8);
+            const int code = 255 - static_cast<int>(std::llround(24.0 * std::log2(1.0 + r_ig)));
+            gq8 = static_cast<uint8_t>(std::clamp(code, 1, 255));
+        }
         geq_remap[static_cast<size_t>(i)] = dst.intern_gene_eq(
             gv, 0,
             gm.empty() ? nullptr : &gm,
@@ -349,7 +360,7 @@ static inline uint64_t stream_merge_accumulator(
     }
 
     uint32_t n_sh = rd_pod<uint32_t>(fp, path, hasher);
-    if (n_sh != MolAccumulator::N_SHARDS) {
+    if (n_sh == 0 || n_sh > 4096U) {
         throw std::runtime_error("Incompatible shard bucket count in VERNIER shard: " + path);
     }
 
@@ -417,6 +428,11 @@ static inline void write_shard_header(FILE* fp, const ShardHeaderMeta& meta, con
     wr_pod(fp, meta.n_umi_reads, path, hasher);
     wr_pod(fp, meta.n_internal_reads, path, hasher);
     wr_pod(fp, meta.inferred_strand, path, hasher);
+    if ((meta.flags & SHARD_FLAG_HAS_EXT_STATS) != 0u) {
+        wr_pod(fp, meta.linked_decoded, path, hasher);
+        wr_pod(fp, meta.intergenic_umi_reads, path, hasher);
+        wr_pod(fp, meta.intergenic_internal_reads, path, hasher);
+    }
 }
 
 static inline ShardHeaderMeta read_shard_header(FILE* fp, const std::string& path, Sha256* hasher = nullptr) {
@@ -453,6 +469,13 @@ static inline ShardHeaderMeta read_shard_header(FILE* fp, const std::string& pat
     m.n_umi_reads = rd_pod<uint64_t>(fp, path, hasher);
     m.n_internal_reads = rd_pod<uint64_t>(fp, path, hasher);
     m.inferred_strand = rd_pod<int32_t>(fp, path, hasher);
+    if ((m.flags & SHARD_FLAG_HAS_EXT_STATS) != 0u) {
+        m.linked_decoded = rd_pod<uint64_t>(fp, path, hasher);
+        m.intergenic_umi_reads = rd_pod<uint64_t>(fp, path, hasher);
+        m.intergenic_internal_reads = rd_pod<uint64_t>(fp, path, hasher);
+    } else {
+        m.intergenic_umi_reads = (m.mapped_reads > m.gene_assigned) ? (m.mapped_reads - m.gene_assigned) : 0ULL;
+    }
     return m;
 }
 
@@ -597,6 +620,10 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
     }
 
     ShardHeaderMeta combined = entries[0].meta;
+    for (const auto& ent : entries) {
+        if ((ent.meta.flags & SHARD_FLAG_HAS_EXT_STATS) == 0u) combined.flags &= ~SHARD_FLAG_HAS_EXT_STATS;
+    }
+    combined.flags |= SHARD_FLAG_HAS_GENIC_LOG2;
     combined.total_reads = 0;
     combined.mapped_reads = 0;
     combined.gene_assigned = 0;
@@ -605,6 +632,9 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
     combined.n_ambig = 0;
     combined.n_umi_reads = 0;
     combined.n_internal_reads = 0;
+    combined.linked_decoded = 0;
+    combined.intergenic_umi_reads = 0;
+    combined.intergenic_internal_reads = 0;
     combined.spot_start = entries.front().meta.spot_start;
     combined.spot_end = entries.back().meta.spot_end;
 
@@ -622,16 +652,17 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
         Sha256 full_hasher;
         (void)detail::read_shard_header(fg.fp, ent.path, &full_hasher);
         const bool has_gq8 = (ent.meta.flags & SHARD_FLAG_HAS_GENIC_Q8) != 0;
+        const bool is_log2 = (ent.meta.flags & SHARD_FLAG_HAS_GENIC_LOG2) != 0;
         uint64_t tot_read = detail::stream_merge_accumulator(
-            fg.fp, mol_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8
+            fg.fp, mol_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2
         );
         if (ent.meta.flags & SHARD_FLAG_IS_SS3) {
             tot_read += detail::stream_merge_accumulator(
-                fg.fp, internal_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8
+                fg.fp, internal_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2
             );
             if (ent.meta.flags & SHARD_FLAG_COMPUTE_ISOFORMS) {
                 tot_read += detail::stream_merge_accumulator(
-                    fg.fp, full_iso_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8
+                    fg.fp, full_iso_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2
                 );
             }
         }
@@ -658,6 +689,9 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
         combined.n_ambig += ent.meta.n_ambig;
         combined.n_umi_reads += ent.meta.n_umi_reads;
         combined.n_internal_reads += ent.meta.n_internal_reads;
+        combined.linked_decoded += ent.meta.linked_decoded;
+        combined.intergenic_umi_reads += ent.meta.intergenic_umi_reads;
+        combined.intergenic_internal_reads += ent.meta.intergenic_internal_reads;
     }
 
     mol_acc.merge_shard_cb_counts();

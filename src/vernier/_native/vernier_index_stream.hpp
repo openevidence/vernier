@@ -318,8 +318,8 @@ struct Decoder {
         if(!p||!*p)p=std::getenv("TMPDIR");
         return std::string(p&&*p?p:"/tmp")+"/vernier-dictionary";
     }
-    Decoder(int src,const uint8_t* archive,size_t payload,const PackedGenome& genome)
-      :g(genome),table(scratch()),out(table.fd),nt(size_t(std::max(1,omp_get_max_threads()))){
+    Decoder(int src,const uint8_t* archive,size_t payload,const PackedGenome& genome,int n_threads=0)
+      :g(genome),table(scratch()),out(table.fd),nt(size_t(std::max(1,n_threads>0?n_threads:omp_get_max_threads()))){
         Input in(src);need(in.size==payload+sizeof(O),"Changed reference file");in.size=payload;
         auto& m=plan.meta;in.read(&m,sizeof(m));
         const auto& e=m.entries;

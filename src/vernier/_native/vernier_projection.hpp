@@ -683,7 +683,7 @@ public:
         return true;
     }
 
-    bool merge(int nt) { PacketTeam team(nt); return merge(team); }
+    bool merge(int nt) { PacketTeam team(nt, true); return merge(team); }
     bool merge(PacketTeam& team) {
         team.ranges(bins.size(), [&](size_t, size_t first, size_t last) {
             for (size_t i = first; i < last; ++i) {

@@ -1,38 +1,270 @@
-// vernier_transcript.hpp — align a read to what a molecule is: joined exons followed by a poly(A) tail.
+// vernier_transcript.hpp — unified generative alignment of templated mRNA exons + non-templated 3' poly(A) / 5' poly(T) tail.
 //
-// A mature transcript has no cuts. Aligned to the genome it has one at every junction, and a gap close to a junction, an
-// exon too short to hold a seed, or an exon at the end of the read costs it points that an unspliced copy of the same
-// sequence elsewhere never loses. Reads with sequencing gaps then drift to the copy. Here the read is laid along the
-// annotated transcript itself, from one exact match to the next, so that equal sequences score equally. The tail is
-// weighed separately: every annotated transcript has one, so a run of A next to a copy is no evidence for the copy.
+// Every sequenced RNA molecule consists of a templated reference body followed optionally by one post-transcriptional 3' poly(A)
+// tail (or 5' poly(T) on the reverse genomic strand). Scoring templated sequence and non-templated poly(A) emission under one
+// directional generative likelihood—activated only when a terminal homopolymer exceeds two reference bases of self-information—
+// makes post-transcriptional poly(A) tails and retrotransposed genomic poly(A) tracts likelihood-neutral across all splits
+// without crediting 1–2 bp soft-clipped SNPs or requiring post-hoc re-alignment passes.
 //
 // Included by vernier_core.hpp, inside namespace vernier, after the scoring model and the splice model.
 #pragma once
 
 struct FreeEnd {
-    double score = 0.0;                                      // best score with the end inside the transcript
+    double score = 0.0;                                      // templated body score of the optimal cleavage/end cell
     int q = 0, t = 0;                                        // read and transcript bases used by it
-    double tail = 0.0;                                       // what the best end in the tail adds
 };
 
-static constexpr double CLIP_COST = 0.35;                    // per read base left out, as everywhere in this aligner
+static constexpr double CLIP_COST = 0.35;                    // per unexplained read base left out, as everywhere in this aligner
 
-// Banded affine alignment of q[0, ql) to t[0, tl), both starts pinned, end free. t[body, tl) is the tail. Using a read base
-// saves its CLIP_COST. With `bt`, the choices of every cell are kept for trace_free_end.
-static inline FreeEnd extend_free_scalar(const uint8_t* q, int ql, const uint8_t* t, int tl, int body, int band, const ScoringModel& sm, uint8_t* bt) {
+struct PolyATailProfile {
+    uint32_t L = 0;
+    double mt = 2.35;                                        // sm.match + CLIP_COST
+    double mx = -4.15;                                       // sm.mismatch + CLIP_COST
+    double tau_gate = 4.70;                                  // 2 * (sm.match + CLIP_COST): 1-2 bp terminal 'A'/'T' never activate
+    double tip_pen = 1.0;                                    // 0.5 * sm.match per unaligned outer adapter base past tail
+    double max_slack = 0.0;                                  // exact global upper bound on rank - raw_body_score for below()
+    double max_clip_restore = 0.0;                           // exact global upper bound on res.score clip restoration
+    uint32_t q_body_lo[2] = {0, 0};
+    uint32_t q_body_hi[2] = {0, 0};
+    uint32_t p_pa[2] = {0, 0};
+    uint32_t b_pt[2] = {0, 0};
+    bool has_suf[2] = {false, false};
+    bool has_pre[2] = {false, false};
+    uint32_t last_a = 0, first_t = 0;                        // A at the end of the read and T at its start, up to 3
+    bool any_tail = false;                                   // false: no end of the read can hold a tail, and the rest is unset
+    std::vector<double> suf_a, pre_t;
+    std::vector<uint32_t> suf_end, pre_beg;
+
+    // An upper bound of the best tail at either end, in one pass and rounded up: most reads have none, and need no more.
+    bool may_hold_tail(const std::string& seq) const {
+        constexpr double UNIT = 1024.0;
+        const int64_t hit = int64_t(std::ceil(mt * UNIT)), miss = int64_t(std::ceil(mx * UNIT)), tip = int64_t(std::floor(tip_pen * UNIT));
+        const int64_t a[5] = {hit, miss, miss, miss, 0}, t[5] = {miss, miss, miss, hit, 0};
+        int64_t end_a = 0, end_t = 0, most = 0, left_out = 0;
+        for (size_t k = 0, n = seq.size(); k < n; ++k) {
+            const uint8_t last = base2bit(seq[n - 1 - k]), first = base2bit(seq[k]);
+            end_a = a[last < 4 ? last : 4] + std::max(end_a, left_out);
+            end_t = t[first < 4 ? first : 4] + std::max(end_t, left_out);
+            most = std::max(most, std::max(end_a, end_t));
+            left_out -= tip;
+        }
+        return most > int64_t(std::floor(tau_gate * UNIT));
+    }
+
+    void init(const std::string& seq, const ScoringModel& sm) {
+        L = static_cast<uint32_t>(seq.size());
+        mt = sm.match + CLIP_COST;
+        mx = sm.mismatch + CLIP_COST;
+        tau_gate = 2.0 * mt;
+        tip_pen = 0.5 * sm.match;
+        for (last_a = 0; last_a < 3U && last_a < L && base2bit(seq[L - 1U - last_a]) == 0; ) ++last_a;
+        for (first_t = 0; first_t < 3U && first_t < L && base2bit(seq[first_t]) == 3; ) ++first_t;
+        any_tail = may_hold_tail(seq);
+        if (!any_tail) {
+            max_slack = max_clip_restore = 0.0;
+            for (int d = 0; d < 2; ++d) { q_body_lo[d] = b_pt[d] = 0U; q_body_hi[d] = p_pa[d] = L; has_suf[d] = has_pre[d] = false; }
+            return;
+        }
+        suf_a.resize(size_t(L) + 1);
+        pre_t.resize(size_t(L) + 1);
+        suf_end.resize(size_t(L) + 1);
+        pre_beg.resize(size_t(L) + 1);
+
+        suf_a[L] = 0.0;
+        suf_end[L] = L;
+        for (uint32_t k = 1; k <= L; ++k) {
+            const uint32_t idx = L - k;
+            const uint8_t c = base2bit(seq[idx]);
+            const double d = (c == 0) ? mt : ((c < 4) ? mx : 0.0);
+            const double v = d + suf_a[idx + 1];
+            if (v > 0.0) { suf_a[idx] = v; suf_end[idx] = suf_end[idx + 1]; }
+            else { suf_a[idx] = 0.0; suf_end[idx] = idx; }
+        }
+
+        pre_t[0] = 0.0;
+        pre_beg[0] = 0;
+        for (uint32_t k = 1; k <= L; ++k) {
+            const uint8_t c = base2bit(seq[k - 1]);
+            const double d = (c == 3) ? mt : ((c < 4) ? mx : 0.0);
+            const double v = d + pre_t[k - 1];
+            if (v > 0.0) { pre_t[k] = v; pre_beg[k] = pre_beg[k - 1]; }
+            else { pre_t[k] = 0.0; pre_beg[k] = k; }
+        }
+
+        double best_epa = tau_gate, best_ept = tau_gate;
+        uint32_t b_pa0 = L, e_pt0 = 0;
+        for (uint32_t b = 0; b <= L; ++b) {
+            if (b < L) {
+                const double epa = suf_a[b] - tip_pen * double(L - suf_end[b]);
+                if (epa > best_epa) { best_epa = epa; b_pa0 = b; }
+            }
+            if (b > 0) {
+                const double ept = pre_t[b] - tip_pen * double(pre_beg[b]);
+                if (ept > best_ept || (ept == best_ept && ept > tau_gate)) { best_ept = ept; e_pt0 = b; }
+            }
+        }
+
+        has_suf[0] = (b_pa0 < L);
+        has_pre[0] = (e_pt0 > 0);
+        has_suf[1] = has_pre[0];
+        has_pre[1] = has_suf[0];
+
+        const uint32_t p_pa0 = has_suf[0] ? suf_end[b_pa0] : L;
+        const uint32_t b_pt0 = has_pre[0] ? pre_beg[e_pt0] : 0U;
+        p_pa[0] = p_pa0;
+        b_pt[0] = b_pt0;
+        p_pa[1] = L - b_pt0;
+        b_pt[1] = L - p_pa0;
+
+        uint32_t env_lo0 = e_pt0, env_hi0 = b_pa0;
+        if (env_hi0 < L && env_lo0 > 0 && env_hi0 <= env_lo0) {
+            if (best_epa > best_ept) env_lo0 = 0;
+            else if (best_ept > best_epa) env_hi0 = L;
+            else { env_lo0 = 0; env_hi0 = L; }
+        }
+        q_body_lo[0] = env_lo0;
+        q_body_hi[0] = env_hi0;
+        q_body_lo[1] = L - env_hi0;
+        q_body_hi[1] = L - env_lo0;
+
+        max_slack = 0.0;
+        uint32_t max_span = 0;
+        for (uint32_t b = 0; b <= L; ++b) {
+            const uint32_t sp_a = suf_end[b] - b;
+            if ((has_suf[0] && b >= b_pa0 && b < p_pa0) || (suf_a[b] - tip_pen * double(L - suf_end[b]) > tau_gate)) {
+                if (suf_a[b] > max_slack) max_slack = suf_a[b];
+                if (sp_a > max_span) max_span = sp_a;
+            }
+            const uint32_t sp_t = b - pre_beg[b];
+            if ((has_pre[0] && b > b_pt0 && b <= e_pt0) || (pre_t[b] - tip_pen * double(pre_beg[b]) > tau_gate)) {
+                if (pre_t[b] > max_slack) max_slack = pre_t[b];
+                if (sp_t > max_span) max_span = sp_t;
+            }
+        }
+        max_clip_restore = CLIP_COST * double(max_span);
+    }
+
+    inline double suf_val(int dir, uint32_t q1) const {
+        if (q1 > L) return 0.0;
+        return (dir == 0) ? suf_a[q1] : pre_t[L - q1];
+    }
+    inline uint32_t suf_span(int dir, uint32_t q1) const {
+        if (q1 > L) return 0U;
+        return (dir == 0) ? (suf_end[q1] - q1) : ((L - q1) - pre_beg[L - q1]);
+    }
+    inline double pre_val(int dir, uint32_t q0) const {
+        if (q0 > L) return 0.0;
+        return (dir == 0) ? pre_t[q0] : suf_a[L - q0];
+    }
+    inline uint32_t pre_span(int dir, uint32_t q0) const {
+        if (q0 > L) return 0U;
+        return (dir == 0) ? (q0 - pre_beg[q0]) : (suf_end[L - q0] - (L - q0));
+    }
+
+    inline std::pair<double, uint32_t> active_suf(int dir, uint32_t q1) const {
+        if (!any_tail || q1 >= L) return {0.0, 0U};
+        const double g = suf_val(dir, q1);
+        if (g <= 0.0) return {0.0, 0U};
+        const uint32_t sp = suf_span(dir, q1);
+        const uint32_t adp = (L - q1) - sp;
+        const uint32_t b_start = (dir == 0) ? q_body_hi[0] : (L - q_body_lo[0]);
+        if ((has_suf[dir] && q1 >= b_start && q1 < p_pa[dir]) || (g - tip_pen * double(adp) > tau_gate)) {
+            return {g, sp};
+        }
+        return {0.0, 0U};
+    }
+
+    inline std::pair<double, uint32_t> active_pre(int dir, uint32_t q0) const {
+        if (!any_tail || q0 == 0U || q0 > L) return {0.0, 0U};
+        const double g = pre_val(dir, q0);
+        if (g <= 0.0) return {0.0, 0U};
+        const uint32_t sp = pre_span(dir, q0);
+        const uint32_t adp = q0 - sp;
+        const uint32_t e_end = (dir == 0) ? q_body_lo[0] : (L - q_body_hi[0]);
+        if ((has_pre[dir] && q0 > b_pt[dir] && q0 <= e_end) || (g - tip_pen * double(adp) > tau_gate)) {
+            return {g, sp};
+        }
+        return {0.0, 0U};
+    }
+
+    // Evaluates + strand 3' end: if read has active 3' poly(A) tail, credits non-templated emissions; if read ended after
+    // 1-2 'A's (`q1 == L`) inside a >=8-bp genomic poly(A) tract in `g`, discounts those 1-2 homopolymer-prefix bases.
+    inline std::pair<double, uint32_t> eval_plus(const PackedGenome& g, uint32_t cid, uint64_t rb0, uint64_t rb1, int dir, uint32_t q1) const {
+        if (q1 < L) return active_suf(dir, q1);
+        if (!has_suf[dir] && q1 == L && rb1 > rb0 && cid < g.chroms.size()) {
+            const uint64_t c_lo = g.chroms[cid].offset, c_hi = c_lo + g.chroms[cid].length;
+            uint32_t k_in = 0;
+            while (k_in < 3U && rb1 - k_in > rb0 && g.get_base_safe(rb1 - 1U - k_in) == 0) ++k_in;
+            const uint32_t match = std::min(k_in, dir == 0 ? last_a : first_t);     // the read must show the tract too
+            if (k_in <= 2U && match >= 1U) {
+                uint32_t k_right = 0;
+                while (k_in + k_right < 8U && rb1 + k_right < c_hi && g.get_base_safe(rb1 + k_right) == 0) ++k_right;
+                if (k_right > 0U && k_in + k_right >= 8U) return {-double(match) * mt, 0U};
+            }
+        }
+        return {0.0, 0U};
+    }
+
+    inline std::pair<double, uint32_t> eval_minus(const PackedGenome& g, uint32_t cid, uint64_t rb0, uint64_t rb1, int dir, uint32_t q0) const {
+        if (q0 > 0U) return active_pre(dir, q0);
+        if (!has_pre[dir] && q0 == 0U && rb1 > rb0 && cid < g.chroms.size()) {
+            const uint64_t c_lo = g.chroms[cid].offset;
+            uint32_t k_in = 0;
+            while (k_in < 3U && rb0 + k_in < rb1 && g.get_base_safe(rb0 + k_in) == 3) ++k_in;
+            const uint32_t match = std::min(k_in, dir == 0 ? first_t : last_a);
+            if (k_in <= 2U && match >= 1U) {
+                uint32_t k_left = 0;
+                while (k_in + k_left < 8U && rb0 - k_left > c_lo && g.get_base_safe(rb0 - 1U - k_left) == 3) ++k_left;
+                if (k_left > 0U && k_in + k_left >= 8U) return {-double(match) * mt, 0U};
+            }
+        }
+        return {0.0, 0U};
+    }
+
+    inline std::pair<double, uint32_t> eval_alignment(
+        const PackedGenome& g, const AlignmentResult& r, int8_t protocol_strand, int8_t force_strand = 0
+    ) const {
+        if (!r.mapped || r.ref_blocks.empty()) return {0.0, 0U};
+        const int dir = r.is_rc ? 1 : 0;
+        int8_t req = force_strand;
+        if (req == 0) {
+            if (protocol_strand == 1) req = r.is_rc ? -1 : 1;
+            else if (protocol_strand == -1) req = r.is_rc ? 1 : -1;
+            else req = r.splice_strand;
+        }
+        const uint32_t q0 = r.lead_soft_clip;
+        const uint32_t q1 = (r.trail_soft_clip <= L) ? (L - r.trail_soft_clip) : 0U;
+        if (req > 0) return eval_plus(g, r.chrom_idx, r.ref_blocks.back().first, r.ref_blocks.back().second, dir, q1);
+        if (req < 0) return eval_minus(g, r.chrom_idx, r.ref_blocks.front().first, r.ref_blocks.front().second, dir, q0);
+        const auto [ap, sp] = eval_plus(g, r.chrom_idx, r.ref_blocks.back().first, r.ref_blocks.back().second, dir, q1);
+        const auto [am, sm_sp] = eval_minus(g, r.chrom_idx, r.ref_blocks.front().first, r.ref_blocks.front().second, dir, q0);
+        if (ap > am) return {ap, sp};
+        if (am > ap) return {am, sm_sp};
+        return {ap, std::max(sp, sm_sp)};
+    }
+};
+
+// Banded affine alignment of q[0, ql) to t[0, tl), both starts pinned, end free. Using a read base saves its CLIP_COST.
+// Optional `row_tail[0..ql]` adds the non-templated poly(A)/poly(T) tail gain when cleaving after consuming `i` query bases.
+static inline FreeEnd extend_free_scalar(const uint8_t* q, int ql, const uint8_t* t, int tl, int body, int band, const ScoringModel& sm, uint8_t* bt, const float* row_tail = nullptr) {
     const float NEG = -1e15f, go = float(sm.gap_open), ge = float(sm.gap_ext), cl = float(CLIP_COST), mt = float(sm.match) + cl, mx = float(sm.mismatch) + cl;
     const int W = 2 * band + 1, WP = W + 2;
     thread_local std::vector<float> buf;
     buf.assign(6 * size_t(WP), NEG);
-    float *Mp = buf.data(), *Ip = Mp + WP, *Dp = Ip + WP, *Mc = Dp + WP, *Ic = Mc + WP, *Dc = Ic + WP;
-    Mp[band + 1] = 0.0f;
-    for (int j = 1; j <= std::min(tl, band); ++j) { Dp[j + band + 1] = go + float(j - 1) * ge; if (bt) bt[j + band] = (j > 1) ? 8 : 0; }
-    float best = 0.0f, all = 0.0f; int bi = 0, bj = 0;
+    float* const B0 = buf.data();
+    B0[band + 1] = 0.0f;
+    for (int j = 1; j <= std::min(tl, band); ++j) { B0[2 * WP + j + band + 1] = go + float(j - 1) * ge; if (bt) bt[j + band] = (j > 1) ? 8 : 0; }
+    float best_tot = row_tail ? row_tail[0] : 0.0f, best = 0.0f;
+    int bi = 0, bj = 0;
     for (int i = 1; i <= ql; ++i) {
+        const int prv = (i - 1) & 1, cur = i & 1;
+        float *Mp = B0 + prv * 3 * WP, *Ip = Mp + WP, *Dp = Ip + WP;
+        float *Mc = B0 + cur * 3 * WP, *Ic = Mc + WP, *Dc = Ic + WP;
         const int j_lo = std::max(0, i - band), j_hi = std::min(tl, i + band);
         if (j_lo > j_hi) break;
         const int k_lo = j_lo - i + band, k_hi = j_hi - i + band;
         Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
+        const float rt = row_tail ? row_tail[i] : 0.0f;
         for (int j = j_lo; j <= j_hi; ++j) {
             const int c = j - i + band + 1;
             const float fm = Mp[c + 1] + go + cl, fi = Ip[c + 1] + ge + cl;
@@ -48,14 +280,12 @@ static inline FreeEnd extend_free_scalar(const uint8_t* q, int ql, const uint8_t
                 if (Dp[c] > pm) { pm = Dp[c]; mp = 2; }
                 Mc[c] = pm + ((q[i - 1] < 4 && q[i - 1] == t[j - 1]) ? mt : mx);
                 fl |= mp;
-                if (Mc[c] > all) all = Mc[c];
-                if (j <= body && Mc[c] > best) { best = Mc[c]; bi = i; bj = j; }
+                if (j <= body && Mc[c] + rt > best_tot) { best_tot = Mc[c] + rt; best = Mc[c]; bi = i; bj = j; }
             }
             if (bt) bt[size_t(i) * size_t(W) + size_t(c - 1)] = fl;
         }
-        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
     }
-    return {double(best), bi, bj, double(all) - double(best)};
+    return {double(best), bi, bj};
 }
 
 #if VERNIER_HAS_X86_SIMD
@@ -68,38 +298,40 @@ static inline int first_equal_avx2(const float* p, int n, float v) {
     return i;
 }
 
-// The same recurrence and tie rules, eight cells at a time. The score rises in most rows, so the place of the best cell is
-// looked up only once the rise ends: until then its row is still at hand.
+// The same recurrence and tie rules, eight cells at a time.
 __attribute__((target("avx2,fma")))
-static inline FreeEnd extend_free_avx2(const uint8_t* q, int ql, const uint8_t* t0, int tl, int body, int band, const ScoringModel& sm) {
+static inline FreeEnd extend_free_avx2(const uint8_t* q, int ql, const uint8_t* t0, int tl, int body, int band, const ScoringModel& sm, const float* row_tail = nullptr) {
     const float NEG = -1e15f, go = float(sm.gap_open), ge = float(sm.gap_ext), cl = float(CLIP_COST), mt = float(sm.match) + cl, mx = float(sm.mismatch) + cl;
     const int stride = (2 * band + 3 + 8 + 7 + 8) & ~7;
     thread_local std::vector<float> buf;
-    thread_local std::vector<uint8_t> pad;                   // the transcript with room on both sides: rows are done in whole vectors
+    thread_local std::vector<uint8_t> pad;
     buf.assign(6 * size_t(stride), NEG);
     pad.assign(size_t(tl) + 32, 9);
     std::memcpy(pad.data() + 8, t0, size_t(tl));
     const uint8_t* t = pad.data() + 8;
-    float *Mp = buf.data(), *Ip = Mp + stride, *Dp = Ip + stride, *Mc = Dp + stride, *Ic = Mc + stride, *Dc = Ic + stride;
+    float* const B0 = buf.data();
     const __m256 vgi = _mm256_set1_ps(go + cl), vei = _mm256_set1_ps(ge + cl), vgo = _mm256_set1_ps(go), vm = _mm256_set1_ps(mt), vx = _mm256_set1_ps(mx), none = _mm256_set1_ps(NEG);
     const __m256i lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), inside = _mm256_set1_epi32(body);
-    Mp[band + 1] = 0.0f;
-    for (int j = 1; j <= std::min(tl, band); ++j) Dp[j + band + 1] = go + float(j - 1) * ge;
-    float best = 0.0f, all = 0.0f; int bi = 0, bj = 0;
+    B0[band + 1] = 0.0f;
+    for (int j = 1; j <= std::min(tl, band); ++j) B0[2 * stride + j + band + 1] = go + float(j - 1) * ge;
+    float best_tot = row_tail ? row_tail[0] : 0.0f, best = 0.0f;
+    int bi = 0, bj = 0;
     int last = 0;
-    bool look = false;                                       // the best cell is in the row before, column unknown
+    bool look = false;
     const auto place = [&](const float* row, int i) {
         const int off = band - i + 1, x0 = std::max(1, i - band), e = std::min(std::min(tl, i + band), body);
         bi = i; bj = x0 + first_equal_avx2(row + x0 + off, e - x0 + 1, best); look = false;
     };
     for (int i = 1; i <= ql; ++i) {
+        const int prv = (i - 1) & 1, cur = i & 1;
+        float *Mp = B0 + prv * 3 * stride, *Ip = Mp + stride, *Dp = Ip + stride;
+        float *Mc = B0 + cur * 3 * stride, *Ic = Mc + stride, *Dc = Ic + stride;
         const int j_lo = std::max(0, i - band), j_hi = std::min(tl, i + band), off = band - i + 1;
         if (j_lo > j_hi) break;
         const uint8_t qb = q[i - 1];
         const __m256i vq = _mm256_set1_epi32(qb < 4 ? int(qb) : 99), end = _mm256_set1_epi32(j_hi);
-        // The cell one further on is taken from two whole vectors: a load that straddles two fresh stores would wait for both.
         __m256 m0 = _mm256_loadu_ps(Mp + j_lo + off), i0 = _mm256_loadu_ps(Ip + j_lo + off), before = none;
-        __m256 row = none, in = none;
+        __m256 in = none;
         float carry = NEG;
         for (int j = j_lo; j <= j_hi + 1; j += 8) {
             const int c = j + off;
@@ -116,7 +348,6 @@ static inline FreeEnd extend_free_avx2(const uint8_t* q, int ql, const uint8_t* 
             _mm256_storeu_ps(Mc + c, mc);
             _mm256_storeu_ps(Ic + c, _mm256_blendv_ps(ic, none, past));
             _mm256_storeu_ps(Dc + c, _mm256_blendv_ps(dc, none, past));
-            row = _mm256_max_ps(row, mc);
             in = _mm256_max_ps(in, _mm256_blendv_ps(mc, none, _mm256_castsi256_ps(_mm256_cmpgt_epi32(vj, inside))));
             const __m128 hi = _mm256_extractf128_ps(dc, 1);
             carry = _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, 3)) + ge;
@@ -127,45 +358,45 @@ static inline FreeEnd extend_free_avx2(const uint8_t* q, int ql, const uint8_t* 
             x = _mm_max_ps(x, _mm_movehl_ps(x, x));
             return _mm_cvtss_f32(_mm_max_ss(x, _mm_shuffle_ps(x, x, 1)));
         };
-        all = std::max(all, most(row));
         const float here = most(in);
-        if (here > best) { best = here; look = true; }
+        const float tot_here = here + (row_tail ? row_tail[i] : 0.0f);
+        if (tot_here > best_tot) { best_tot = tot_here; best = here; look = true; }
         else if (look) place(Mp, i - 1);
         last = i;
-        std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
     }
-    if (look) place(Mp, last);
-    return {double(best), bi, bj, double(all) - double(best)};
+    if (look) place(B0 + (last & 1) * 3 * stride, last);
+    return {double(best), bi, bj};
 }
 #endif
 
-static inline FreeEnd extend_free(const uint8_t* q, int ql, const uint8_t* t, int tl, int body, int band, const ScoringModel& sm, uint8_t* bt = nullptr) {
+static inline FreeEnd extend_free(const uint8_t* q, int ql, const uint8_t* t, int tl, int body, int band, const ScoringModel& sm, uint8_t* bt = nullptr, const float* row_tail = nullptr) {
     if (ql <= 0 || tl <= 0) return {};
 #if VERNIER_HAS_X86_SIMD
-    if (!bt && cpu_has_avx2_fma()) return extend_free_avx2(q, ql, t, tl, body, band, sm);
+    if (!bt && cpu_has_avx2_fma()) return extend_free_avx2(q, ql, t, tl, body, band, sm, row_tail);
 #endif
-    return extend_free_scalar(q, ql, t, tl, body, band, sm, bt);
+    return extend_free_scalar(q, ql, t, tl, body, band, sm, bt, row_tail);
 }
 
-// Lays the read along annotated transcripts, holding on to its exact matches: between two of them the read is aligned to the
-// transcript end to end, beyond the outermost ones with a free end. Isoforms share most of these stretches, and each distinct
-// stretch is aligned once per locus.
 struct TranscriptAligner {
-    struct Hold { uint32_t q, n; uint64_t r; };              // an exact match, in read order
+    struct Hold { uint32_t q, n; uint64_t r; };
     using Parts = std::vector<std::pair<uint64_t, uint64_t>>;
-    struct Stretch { int kind; uint32_t q0, q1; size_t tail; Parts parts; FreeEnd end; };      // kind: -1 before, 0 between, +1 after
-    std::vector<uint8_t> read, bases, codes, bt;             // the read as codes, in alignment direction; scratch
+    struct Stretch { int kind; int8_t tail_st; uint32_t q0, q1; Parts parts; FreeEnd end; };
+    std::vector<uint8_t> read, bases, codes, bt;
+    std::vector<float> rtail;
     std::vector<Stretch> known;
     std::vector<Hold> kept;
     std::vector<uint64_t> kept_t;
     std::vector<size_t> path;
     Parts parts;
 
+    static void rev_u8(std::vector<uint8_t>& v) {
+        const size_t n = v.size();
+        for (size_t i = 0; i < n / 2; ++i) { const uint8_t t = v[i]; v[i] = v[n - 1 - i]; v[n - 1 - i] = t; }
+    }
     void set_read(const std::string& s) { read.resize(s.size()); for (size_t i = 0; i < s.size(); ++i) read[i] = base2bit(s[i]); }
     void new_locus() { known.clear(); }
     static int band_of(int n) { return std::clamp(n / 8, 14, 160); }
 
-    // Transcript bases [t0, t1) as genome parts, in genome order; t counts from the transcript's lower genome end.
     static void parts_of(const TxRecord& tr, uint64_t t0, uint64_t t1, Parts& out) {
         out.clear();
         uint64_t at = 0;
@@ -188,7 +419,7 @@ struct TranscriptAligner {
     static double between(const uint8_t* q, int ql, const uint8_t* t, int tl, const ScoringModel& sm) {
         if (ql == 0 && tl == 0) return 0.0;
         if (ql == 0 || tl == 0) return sm.gap_open + double(std::max(ql, tl) - 1) * sm.gap_ext;
-        if (ql == tl) {                                      // two gaps cost more than this many mismatches
+        if (ql == tl) {
             int x = 0;
             for (int i = 0; i < ql; ++i) x += !(q[i] < 4 && q[i] == t[i]);
             const double flat = double(ql - x) * sm.match + double(x) * sm.mismatch;
@@ -200,16 +431,18 @@ struct TranscriptAligner {
 #endif
         return pinned(q, ql, t, tl, band, sm, nullptr);
     }
-    // Both ends pinned; with `ops`, the steps from first to last.
     static double pinned(const uint8_t* q, int ql, const uint8_t* t, int tl, int band, const ScoringModel& sm, std::vector<char>* ops) {
         const double NEG = -1e15;
         const int W = 2 * band + 1, WP = W + 2;
         std::vector<double> buf(6 * size_t(WP), NEG);
         std::vector<uint8_t> from(ops ? size_t(ql + 1) * size_t(W) : 0, 0);
-        double *Mp = buf.data(), *Ip = Mp + WP, *Dp = Ip + WP, *Mc = Dp + WP, *Ic = Mc + WP, *Dc = Ic + WP;
-        Mp[band + 1] = 0.0;
-        for (int j = 1; j <= std::min(tl, band); ++j) { Dp[j + band + 1] = sm.gap_open + (j - 1) * sm.gap_ext; if (ops) from[size_t(j + band)] = j > 1 ? 8 : 0; }
+        double* const B0 = buf.data();
+        B0[band + 1] = 0.0;
+        for (int j = 1; j <= std::min(tl, band); ++j) { B0[2 * WP + j + band + 1] = sm.gap_open + (j - 1) * sm.gap_ext; if (ops) from[size_t(j + band)] = j > 1 ? 8 : 0; }
         for (int i = 1; i <= ql; ++i) {
+            const int prv = (i - 1) & 1, cur = i & 1;
+            double *Mp = B0 + prv * 3 * WP, *Ip = Mp + WP, *Dp = Ip + WP;
+            double *Mc = B0 + cur * 3 * WP, *Ic = Mc + WP, *Dc = Ic + WP;
             const int j_lo = std::max(0, i - band), j_hi = std::min(tl, i + band);
             const int k_lo = j_lo - i + band, k_hi = j_hi - i + band;
             Mc[k_lo] = Ic[k_lo] = Dc[k_lo] = Mc[k_hi + 2] = Ic[k_hi + 2] = Dc[k_hi + 2] = NEG;
@@ -231,12 +464,12 @@ struct TranscriptAligner {
                 }
                 if (ops) from[size_t(i) * size_t(W) + size_t(c - 1)] = fl;
             }
-            std::swap(Mp, Mc); std::swap(Ip, Ic); std::swap(Dp, Dc);
         }
+        const double* Mlast = B0 + (ql & 1) * 3 * WP;
         const int c = tl - ql + band + 1;
-        double best = Mp[c]; uint8_t state = 0;
-        if (Ip[c] > best) { best = Ip[c]; state = 1; }
-        if (Dp[c] > best) { best = Dp[c]; state = 2; }
+        double best = Mlast[c]; uint8_t state = 0;
+        if (Mlast[WP + c] > best) { best = Mlast[WP + c]; state = 1; }
+        if (Mlast[2 * WP + c] > best) { best = Mlast[2 * WP + c]; state = 2; }
         if (ops) {
             ops->clear();
             steps(from, band, ql, tl, state, *ops);
@@ -256,106 +489,153 @@ struct TranscriptAligner {
         }
     }
 
-    // One stretch: `parts` in genome order, its poly(A) tail (if any) on the outer side.
-    size_t stretch(const PackedGenome& g, const ScoringModel& sm, int kind, uint32_t q0, uint32_t q1, size_t tail, uint8_t tail_base) {
-        for (size_t i = 0; i < known.size(); ++i) if (known[i].kind == kind && known[i].q0 == q0 && known[i].q1 == q1 && known[i].tail == tail && known[i].parts == parts) return i;
-        Stretch s{kind, q0, q1, tail, parts, {}};
+    const float* build_row_tail(const PolyATailProfile* tp, int dir, int kind, int8_t tail_st, uint32_t q0, uint32_t q1) {
+        if (!tp) return nullptr;
+        const int ql = int(q1 - q0);
+        if (kind > 0 && tail_st > 0 && tp->has_suf[dir]) {
+            rtail.resize(size_t(ql) + 1);
+            for (int i = 0; i <= ql; ++i) rtail[size_t(i)] = float(tp->active_suf(dir, q0 + uint32_t(i)).first);
+            return rtail.data();
+        }
+        if (kind < 0 && tail_st < 0 && tp->has_pre[dir]) {
+            rtail.resize(size_t(ql) + 1);
+            for (int i = 0; i <= ql; ++i) rtail[size_t(i)] = float(tp->active_pre(dir, q1 - uint32_t(i)).first);
+            return rtail.data();
+        }
+        return nullptr;
+    }
+
+    size_t stretch(const PackedGenome& g, const ScoringModel& sm, int kind, int8_t tail_st, uint32_t q0, uint32_t q1, const PolyATailProfile* tp, int dir) {
+        for (size_t i = 0; i < known.size(); ++i)
+            if (known[i].kind == kind && known[i].tail_st == tail_st && known[i].q0 == q0 && known[i].q1 == q1 && known[i].parts == parts) return i;
+        Stretch s{kind, tail_st, q0, q1, parts, {}};
         bases_of(g, parts, bases);
         const int ql = int(q1 - q0), body = int(bases.size());
         if (kind == 0) { s.end.score = between(read.data() + q0, ql, bases.data(), body, sm); s.end.q = ql; s.end.t = body; }
         else {
             const uint8_t* q = read.data() + q0;
-            if (kind < 0) { std::reverse(bases.begin(), bases.end()); codes.assign(read.begin() + q0, read.begin() + q1); std::reverse(codes.begin(), codes.end()); q = codes.data(); }
-            bases.resize(size_t(body) + tail, tail_base);
-            s.end = extend_free(q, ql, bases.data(), int(bases.size()), body, band_of(ql), sm);
+            if (kind < 0) {
+                rev_u8(bases);
+                codes.resize(size_t(ql));
+                for (int x = 0; x < ql; ++x) codes[size_t(x)] = read[q1 - 1U - uint32_t(x)];
+                q = codes.data();
+            }
+            const float* rt = build_row_tail(tp, dir, kind, tail_st, q0, q1);
+            s.end = extend_free(q, ql, bases.data(), body, body, band_of(ql), sm, nullptr, rt);
         }
         known.push_back(std::move(s));
         return known.size() - 1;
     }
 
-    // Returns the score with the tail; `out` receives the alignment when it beats out.score.
-    double lay(AlignmentResult& out, double cur_rank, const PackedGenome& g, const ScoringModel& sm, const TxRecord& tr, const std::vector<Hold>& holds, bool is_rc, bool need_cigar) {
+    double lay(AlignmentResult& out, double cur_rank, const PackedGenome& g, const ScoringModel& sm, const TxRecord& tr, const std::vector<Hold>& holds, bool is_rc, bool need_cigar, const PolyATailProfile* tp = nullptr) {
         const uint32_t L = uint32_t(read.size());
+        const int dir = is_rc ? 1 : 0;
         kept.clear(); kept_t.clear();
-        uint64_t at = 0, size = 0;
+        uint64_t at = 0;
         size_t e = 0;
-        for (const auto& [a, b] : tr.exons) size += b - a;
-        for (const Hold& h : holds) {                        // those that lie inside an exon, one after the other
+        for (const Hold& h : holds) {
             while (e < tr.exons.size() && tr.exons[e].second <= h.r) { at += tr.exons[e].second - tr.exons[e].first; ++e; }
             if (e == tr.exons.size()) break;
-            if (h.r < tr.exons[e].first || h.r + h.n > tr.exons[e].second) continue;
-            Hold k = h;
-            uint64_t x = at + (h.r - tr.exons[e].first);
-            if (!kept.empty()) {                             // seeds may overlap: the later one gives way
-                const uint32_t q_end = kept.back().q + kept.back().n;
-                const uint64_t t_end = kept_t.back() + kept.back().n, cut = std::max<uint64_t>(q_end > k.q ? q_end - k.q : 0, t_end > x ? t_end - x : 0);
-                if (cut + 4 > k.n) continue;
-                k.q += uint32_t(cut); k.r += cut; k.n -= uint32_t(cut); x += cut;
+            uint64_t sub_at = at;
+            for (size_t e2 = e; e2 < tr.exons.size() && tr.exons[e2].first < h.r + uint64_t(h.n); ++e2) {
+                const uint64_t ex_a = tr.exons[e2].first, ex_b = tr.exons[e2].second;
+                const uint64_t lo = std::max(h.r, ex_a);
+                const uint64_t hi = std::min(h.r + uint64_t(h.n), ex_b);
+                if (hi >= lo + 4U) {
+                    Hold k{h.q + uint32_t(lo - h.r), uint32_t(hi - lo), lo};
+                    uint64_t x = sub_at + (lo - ex_a);
+                    bool skip = false;
+                    if (!kept.empty()) {
+                        if (x < kept_t.back() || k.q < kept.back().q) skip = true;
+                        else {
+                            const uint32_t q_end = kept.back().q + kept.back().n;
+                            const uint64_t t_end = kept_t.back() + kept.back().n;
+                            const uint64_t cut = std::max<uint64_t>(q_end > k.q ? q_end - k.q : 0, t_end > x ? t_end - x : 0);
+                            if (cut + 4 > k.n) skip = true;
+                            else { k.q += uint32_t(cut); k.r += cut; k.n -= uint32_t(cut); x += cut; }
+                        }
+                    }
+                    if (!skip) { kept.push_back(k); kept_t.push_back(x); }
+                }
+                sub_at += ex_b - ex_a;
             }
-            kept.push_back(k); kept_t.push_back(x);
         }
         if (kept.empty()) return -1e18;
-        // No alignment along this transcript can score more than this: bases it leaves out or adds cost a gap each time.
         double most = 0.0;
         for (size_t i = 0; i + 1 < kept.size(); ++i) {
             const double q = double(kept[i + 1].q) - double(kept[i].q + kept[i].n), x = double(kept_t[i + 1]) - double(kept_t[i] + kept[i].n), d = std::abs(q - x);
             if (d > 0.0) most += sm.gap_open + (d - 1.0) * sm.gap_ext;
         }
         if (most + double(L) * sm.match <= cur_rank) return -1e18;
-        path.assign(kept.size() + 1, SIZE_MAX);              // before, between ..., after
-        double score = -CLIP_COST * double(L), tail = 0.0;
+        path.assign(kept.size() + 1, SIZE_MAX);
+        double score = -CLIP_COST * double(L);
         const uint32_t q0 = kept.front().q, q1 = kept.back().q + kept.back().n;
         const uint64_t t0 = kept_t.front(), t1 = kept_t.back() + kept.back().n;
-        const uint8_t tail_base = tr.strand < 0 ? 3 : 0;
+        const int8_t tail_st = tr.strand < 0 ? -1 : 1;
         for (size_t i = 0; i < kept.size(); ++i) {
-            uint32_t same = 0;                               // seeds up to two bases apart were joined: a match may hold a mismatch
-            for (uint32_t k = 0; k < kept[i].n; ++k) same += read[kept[i].q + k] < 4 && read[kept[i].q + k] == g.get_base_safe(kept[i].r + k);
+            uint32_t same = 0;
+            if (!g.has_n(kept[i].r, kept[i].n)) for (uint32_t k = 0; k < kept[i].n; ++k) same += read[kept[i].q + k] == g.get_base_fast(kept[i].r + k);
+            else for (uint32_t k = 0; k < kept[i].n; ++k) same += read[kept[i].q + k] < 4 && read[kept[i].q + k] == g.get_base_safe(kept[i].r + k);
             score += double(same) * sm.match + double(kept[i].n - same) * sm.mismatch + CLIP_COST * double(kept[i].n);
             if (i + 1 == kept.size()) break;
             parts_of(tr, kept_t[i] + kept[i].n, kept_t[i + 1], parts);
-            path[i + 1] = stretch(g, sm, 0, kept[i].q + kept[i].n, kept[i + 1].q, 0, 0);
+            path[i + 1] = stretch(g, sm, 0, 0, kept[i].q + kept[i].n, kept[i + 1].q, nullptr, dir);
             score += known[path[i + 1]].end.score + CLIP_COST * double(kept[i + 1].q - kept[i].q - kept[i].n);
         }
-        if (score + double(q0 + (L - q1)) * (sm.match + CLIP_COST) <= cur_rank) return -1e18;      // not even with perfect ends
+        if (score + double(q0 + (L - q1)) * (sm.match + CLIP_COST) <= cur_rank) return -1e18;
         if (q0) {
             const uint64_t want = q0 + uint32_t(band_of(int(q0)));
             parts_of(tr, t0 > want ? t0 - want : 0, t0, parts);
-            path.front() = stretch(g, sm, -1, 0, q0, tr.strand < 0 && want > t0 ? size_t(want - t0) : 0, tail_base);
-            score += known[path.front()].end.score; tail += known[path.front()].end.tail;
+            path.front() = stretch(g, sm, -1, tail_st < 0 ? tail_st : int8_t(0), 0, q0, tp, dir);
+            score += known[path.front()].end.score;
         }
         if (q1 < L) {
-            const uint64_t want = (L - q1) + uint32_t(band_of(int(L - q1))), left = size - t1;
-            parts_of(tr, t1, std::min(size, t1 + want), parts);
-            path.back() = stretch(g, sm, +1, q1, L, tr.strand > 0 && want > left ? size_t(want - left) : 0, tail_base);
-            score += known[path.back()].end.score; tail += known[path.back()].end.tail;
+            const uint64_t want = (L - q1) + uint32_t(band_of(int(L - q1)));
+            parts_of(tr, t1, t1 + want, parts);
+            path.back() = stretch(g, sm, +1, tail_st > 0 ? tail_st : int8_t(0), q1, L, tp, dir);
+            score += known[path.back()].end.score;
         }
-        if (score + tail <= cur_rank + 1e-6) return score + tail;
         const FreeEnd l = q0 ? known[path.front()].end : FreeEnd{}, r = q1 < L ? known[path.back()].end : FreeEnd{};
         Parts blocks;
         parts_of(tr, t0 - uint64_t(l.t), t1 + uint64_t(r.t), blocks);
-        // exons that touch are one block
+        if (blocks.empty()) return -1e18;
         size_t w = 0;
         for (size_t i = 1; i < blocks.size(); ++i) { if (blocks[i].first == blocks[w].second) blocks[w].second = blocks[i].second; else blocks[++w] = blocks[i]; }
         blocks.resize(w + 1);
+
         uint64_t loc = 0;
         const uint32_t cid = g.global_to_chrom(blocks.front().first, loc);
         const uint64_t c0 = g.chroms[cid].offset;
+        const uint32_t lead_clip = q0 - uint32_t(l.q);
+        const uint32_t trail_clip = L - q1 - uint32_t(r.q);
+        double rank_adj = 0.0;
+        uint32_t tail_span = 0;
+        if (tp) {
+            if (tail_st > 0) std::tie(rank_adj, tail_span) = tp->eval_plus(g, cid, blocks.back().first, blocks.back().second, dir, L - trail_clip);
+            else std::tie(rank_adj, tail_span) = tp->eval_minus(g, cid, blocks.front().first, blocks.front().second, dir, lead_clip);
+        }
+        const double tot_rank = score + rank_adj;
+        if (tot_rank <= cur_rank + 1e-6) return tot_rank;
+
         out.reset();
-        out.mapped = true; out.is_rc = is_rc; out.chrom_idx = cid; out.score = score; out.gapped = true;
+        out.mapped = true; out.is_rc = is_rc; out.chrom_idx = cid;
+        out.score = score + CLIP_COST * double(tail_span);
+        out.gapped = true;
         out.ref_start = blocks.front().first - c0; out.ref_end = blocks.back().second - c0;
-        out.lead_soft_clip = q0 - uint32_t(l.q); out.trail_soft_clip = L - q1 - uint32_t(r.q);
+        out.lead_soft_clip = lead_clip; out.trail_soft_clip = trail_clip;
         out.splice_strand = blocks.size() > 1 ? tr.strand : 0;
         for (size_t i = 0; i + 1 < blocks.size(); ++i) out.junctions.push_back({blocks[i].second - c0, blocks[i + 1].first - c0});
         if (need_cigar) {
             std::vector<char> ops, some;
             if (q0) {
                 const Stretch& s = known[path.front()];
-                bases_of(g, s.parts, bases); std::reverse(bases.begin(), bases.end());
-                codes.assign(read.begin(), read.begin() + q0); std::reverse(codes.begin(), codes.end());
+                bases_of(g, s.parts, bases); rev_u8(bases);
+                codes.resize(size_t(q0));
+                for (uint32_t x = 0; x < q0; ++x) codes[size_t(x)] = read[q0 - 1U - x];
                 const int body = int(bases.size()), band = band_of(int(q0));
-                bases.resize(size_t(body) + s.tail, tail_base);
+                const float* rt = build_row_tail(tp, dir, -1, s.tail_st, 0, q0);
                 bt.assign(size_t(q0 + 1) * size_t(2 * band + 1), 0);
-                extend_free(codes.data(), int(q0), bases.data(), int(bases.size()), body, band, sm, bt.data());
+                extend_free(codes.data(), int(q0), bases.data(), body, body, band, sm, bt.data(), rt);
                 steps(bt, band, l.q, l.t, 0, ops);
             }
             for (size_t i = 0; i < kept.size(); ++i) {
@@ -364,9 +644,8 @@ struct TranscriptAligner {
                 const Stretch& s = known[path[i + 1]];
                 bases_of(g, s.parts, bases);
                 const int ql = int(s.q1 - s.q0), tl = int(bases.size());
-                // the same steps whichever strand the read came from: aligned in the smaller of its two orientations
                 codes.assign(read.begin() + s.q0, read.begin() + s.q1);
-                const auto turn = [](std::vector<uint8_t>& v) { std::reverse(v.begin(), v.end()); for (auto& b : v) if (b < 4) b = uint8_t(3 - b); };
+                const auto turn = [](std::vector<uint8_t>& v) { rev_u8(v); for (auto& b : v) if (b < 4) b = uint8_t(3 - b); };
                 std::vector<uint8_t> q2(codes), t2(bases);
                 turn(q2); turn(t2);
                 const bool flip = std::tie(q2, t2) < std::tie(codes, bases);
@@ -378,9 +657,9 @@ struct TranscriptAligner {
                 const Stretch& s = known[path.back()];
                 bases_of(g, s.parts, bases);
                 const int body = int(bases.size()), rq = int(L - q1), band = band_of(rq);
-                bases.resize(size_t(body) + s.tail, tail_base);
+                const float* rt = build_row_tail(tp, dir, +1, s.tail_st, q1, L);
                 bt.assign(size_t(rq + 1) * size_t(2 * band + 1), 0);
-                extend_free(read.data() + q1, rq, bases.data(), int(bases.size()), body, band, sm, bt.data());
+                extend_free(read.data() + q1, rq, bases.data(), body, body, band, sm, bt.data(), rt);
                 some.clear();
                 steps(bt, band, r.q, r.t, 0, some);
                 ops.insert(ops.end(), some.rbegin(), some.rend());
@@ -396,6 +675,6 @@ struct TranscriptAligner {
             put(int(out.trail_soft_clip), 'S');
         }
         out.ref_blocks = std::move(blocks);
-        return score + tail;
+        return tot_rank;
     }
 };

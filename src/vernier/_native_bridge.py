@@ -81,12 +81,20 @@ def get_lib() -> ctypes.CDLL:
     lib = ctypes.CDLL(str(so_path))
     lib.vernier_create.restype = ctypes.c_void_p
     lib.vernier_destroy.argtypes = [ctypes.c_void_p]
+    lib.vernier_last_error.argtypes = [ctypes.c_void_p]
+    lib.vernier_last_error.restype = ctypes.c_char_p
     lib.vernier_build.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
     lib.vernier_build.restype = ctypes.c_int
     lib.vernier_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.vernier_save.restype = ctypes.c_int
     lib.vernier_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.vernier_load.restype = ctypes.c_int
+    lib.vernier_load_ex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    lib.vernier_load_ex.restype = ctypes.c_int
+    lib.vernier_set_version.argtypes = [ctypes.c_char_p]
+    lib.vernier_set_version.restype = None
+    from . import __version__ as _pkg_ver
+    lib.vernier_set_version(_pkg_ver.encode())
     lib.vernier_stats_json.argtypes = [ctypes.c_void_p]
     lib.vernier_stats_json.restype = ctypes.c_char_p
     lib.vernier_export_gene_meta.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
@@ -111,7 +119,7 @@ def get_lib() -> ctypes.CDLL:
     lib.vernier_map_and_quantify_long.argtypes = [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-        ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
     ]
     lib.vernier_map_and_quantify_long.restype = ctypes.c_char_p
     lib.vernier_get_quant_obs.argtypes = [
@@ -231,7 +239,8 @@ class NativeIndex:
     def build(self, fasta_path: str | Path, gtf_path: str | Path, n_threads: int = 0) -> dict:
         rc = self._lib.vernier_build(self._h, str(fasta_path).encode(), str(gtf_path).encode(), int(n_threads))
         if rc != 0:
-            raise RuntimeError(f"VERNIER index build failed (rc={rc})")
+            detail = self._lib.vernier_last_error(self._h).decode(errors="replace") if hasattr(self._lib, "vernier_last_error") else ""
+            raise RuntimeError(f"VERNIER index build failed (rc={rc}): {detail}" if detail else f"VERNIER index build failed (rc={rc})")
         self._cached_meta = None
         return self.stats()
 
@@ -240,8 +249,8 @@ class NativeIndex:
         if rc != 0:
             raise RuntimeError(f"Failed to save VERNIER index to {path}")
 
-    def load(self, path: str | Path) -> dict:
-        rc = self._lib.vernier_load(self._h, str(path).encode())
+    def load(self, path: str | Path, n_threads: int = 0) -> dict:
+        rc = self._lib.vernier_load_ex(self._h, str(path).encode(), int(n_threads))
         if rc != 0:
             raise RuntimeError(f"Failed to load VERNIER index from {path}")
         self._cached_meta = None
@@ -291,7 +300,7 @@ class NativeIndex:
             ctypes.byref(k_o), ctypes.byref(s_o), ctypes.byref(t_o), ctypes.byref(bkt_m), ctypes.byref(u64_o),
         )
         if rc != 0:
-            raise RuntimeError("Failed to materialize VERNIER index lookup tables")
+            raise RuntimeError((self._lib.vernier_last_error(self._h).decode(errors="replace") if hasattr(self._lib, "vernier_last_error") else "") or "Failed to materialize VERNIER index lookup tables")
         if u64_o.value != 0:
             raise NotImplementedError("GPU syncmer lookup currently requires a 32-bit coordinate index (<= 4.29 Gbp).")
         return {
@@ -316,7 +325,7 @@ class NativeIndex:
             cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
         )
         if rc != 0:
-            raise RuntimeError("Failed to materialize VERNIER index lookup tables")
+            raise RuntimeError((self._lib.vernier_last_error(self._h).decode(errors="replace") if hasattr(self._lib, "vernier_last_error") else "") or "Failed to materialize VERNIER index lookup tables")
         return po, cnt
 
     def align_fastq(
@@ -379,18 +388,20 @@ class NativeIndex:
         X_int = pull_csr(5)
 
         if n > 0:
+            p_cell_arr = np.ctypeslib.as_array(pc_p, shape=(n,)).copy()
             obs_df = pd.DataFrame(
                 {
                     "n_reads": np.ctypeslib.as_array(r_p, shape=(n,)).copy(),
                     "n_umis": np.ctypeslib.as_array(u_p, shape=(n,)).copy(),
                     "n_genes": np.ctypeslib.as_array(g_p, shape=(n,)).copy(),
                     "mean_pep": np.ctypeslib.as_array(pep_p, shape=(n,)).copy(),
-                    "p_cell": np.ctypeslib.as_array(pc_p, shape=(n,)).copy(),
+                    "p_cell": p_cell_arr,
+                    "is_cell": (p_cell_arr >= 0.5),
                 },
                 index=cells,
             )
         else:
-            obs_df = pd.DataFrame(columns=["n_reads", "n_umis", "n_genes", "mean_pep", "p_cell"])
+            obs_df = pd.DataFrame(columns=["n_reads", "n_umis", "n_genes", "mean_pep", "p_cell", "is_cell"])
 
         self._lib.vernier_clear_quant(self._h)
 
@@ -469,6 +480,7 @@ class NativeIndex:
         max_reads: int = 0,
         n_threads: int = 0,
         compute_isoforms: bool = False,
+        out_sam: str | Path = "",
     ):
         fq_s = ";".join(str(p) for p in fq_paths)
         wl_tmp = ""
@@ -481,7 +493,7 @@ class NativeIndex:
             res = self._lib.vernier_map_and_quantify_long(
                 self._h, fq_s.encode(), anchor_seq.encode(), int(cb_len), int(umi_len),
                 wl_tmp.encode(), int(protocol_strand), ctypes.c_uint64(max_reads), int(n_threads),
-                1 if compute_isoforms else 0,
+                1 if compute_isoforms else 0, str(out_sam).encode() if out_sam else b"",
             )
             stats = _parse_json_or_raise(res)
             adata = self._extract_native_anndata(genes_meta, txs_meta, stats.get("umi_m_eff", 0.0), compute_isoforms=compute_isoforms)

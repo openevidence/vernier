@@ -39,6 +39,47 @@ static inline double omp_get_wtime() { return std::chrono::duration<double>(std:
 
 namespace vernier {
 
+struct SamUmiKey {
+    std::string cb;
+    uint32_t gene_idx = 0;
+    std::string raw_umi;
+    bool operator==(const SamUmiKey& o) const {
+        return gene_idx == o.gene_idx && cb == o.cb && raw_umi == o.raw_umi;
+    }
+};
+
+struct SamUmiKeyHash {
+    size_t operator()(const SamUmiKey& k) const noexcept {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (unsigned char c : k.cb) { h ^= c; h *= 0x100000001b3ULL; }
+        h ^= 0x9e3779b97f4a7c15ULL ^ uint64_t(k.gene_idx);
+        h *= 0x100000001b3ULL;
+        for (unsigned char c : k.raw_umi) { h ^= c; h *= 0x100000001b3ULL; }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct SamCorrectionMaps {
+    std::unordered_map<std::string, std::string> cb_remap;
+    std::unordered_map<SamUmiKey, std::string, SamUmiKeyHash> umi_remap;
+    std::unordered_set<std::string> valid_cbs;                // barcodes of the matrix: the only ones a CB tag may name
+    bool matrix_known = false;                                // an empty matrix has no barcodes, so no read gets a tag
+    std::unordered_map<std::string, char> umi_tail;           // raw barcode -> first UMI base that was read as its last base
+    bool has_umi = false;
+    std::mutex mu;
+};
+
+
+
+// A barcode one base short hands the first UMI base to the barcode. Written twice behind the UMI, that base keeps two
+// molecules that differ in it alone at distance 2, so edit-1 deduplication cannot join them.
+static inline uint64_t append_shifted_base(uint64_t umi_pk, uint64_t base) {
+    const uint64_t len = (umi_pk >> 58) & 31ULL;
+    if ((umi_pk >> 63) != 0 || len == 0) return umi_pk;
+    const uint64_t out = std::min<uint64_t>(28ULL, len + 2ULL), at = 2ULL * (out - 2ULL);
+    return (out << 58) | (umi_pk & ((1ULL << at) - 1ULL)) | (((base & 3ULL) * 5ULL) << at);
+}
+
 static inline uint64_t q_mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -223,7 +264,7 @@ public:
 
 
 struct MolAccumulator {
-    static constexpr uint32_t N_SHARDS = 32;
+    static constexpr uint32_t N_SHARDS = 128;
 
     std::vector<std::string> cb_fallback_pool;
     std::unordered_map<std::string, uint64_t> cb_fallback_map;
@@ -347,9 +388,11 @@ struct MolAccumulator {
         GeneEqKey key;
         key.genes.assign(g_ptr, g_ptr + g_len);
         key.genic_q8 = genic_q8;
-        if (g_len > 1) {
+        if (g_len > 1 || genic_q8 < 255) {
             if (gm_ptr) key.masks.assign(gm_ptr, gm_ptr + g_len);
             else key.masks.assign(g_len, static_cast<uint8_t>(1u << std::min<uint8_t>(2, status)));
+        }
+        if (g_len > 1) {
             bool all_255 = true;
             if (gw_ptr) {
                 for (uint32_t i = 0; i < g_len; ++i) if (gw_ptr[i] != 255) { all_255 = false; break; }
@@ -400,9 +443,11 @@ struct MolAccumulator {
         GeneEqKey key;
         key.genes = v;
         key.genic_q8 = genic_q8;
-        if (v.size() > 1) {
+        if (v.size() > 1 || genic_q8 < 255) {
             if (masks && masks->size() == v.size()) key.masks = *masks;
             else key.masks.assign(v.size(), static_cast<uint8_t>(1u << std::min<uint8_t>(2, status)));
+        }
+        if (v.size() > 1) {
             bool all_255 = true;
             if (weights && weights->size() == v.size()) {
                 for (uint8_t w : *weights) if (w != 255) { all_255 = false; break; }
@@ -431,6 +476,18 @@ struct MolAccumulator {
         return it->second;
     }
 
+    static inline uint32_t shard_for_inline(uint64_t cb_pk) {
+        return static_cast<uint32_t>(q_mix64(cb_pk)) & (N_SHARDS - 1);
+    }
+
+    std::string decode_cb(uint64_t cb_pk) const {
+        if ((cb_pk >> 63) == 0) return unpack_dna_inline(cb_pk);
+        return cb_fallback_pool[static_cast<size_t>(cb_pk & 0x7FFFFFFFFFFFFFFFULL)];
+    }
+    std::string decode_umi(uint64_t umi_pk) const {
+        if ((umi_pk >> 63) == 0) return unpack_dna_inline(umi_pk);
+        return umi_fallback_pool[static_cast<size_t>(umi_pk & 0x7FFFFFFFFFFFFFFFULL)];
+    }
     inline uint32_t shard_for(uint64_t cb_pk) const {
         uint64_t h = ((cb_pk >> 63) == 0) ? q_mix64(cb_pk) : q_fnv1a(cb_fallback_pool[static_cast<size_t>(cb_pk & 0x7FFFFFFFFFFFFFFFULL)]);
         return static_cast<uint32_t>(h) & (N_SHARDS - 1);
@@ -607,8 +664,11 @@ struct QuantResult {
     uint64_t unlike_cells = 0;
     int64_t n_cells_called = 0;
     int64_t n_bc_merged = 0;
+    int64_t n_oligo_barcodes_filtered = 0;                    // barcodes that were windows of a primer or adapter
+    int64_t n_short_barcodes_merged = 0;                      // barcodes one base short, joined to their cell
     int64_t n_oversaturated_entries = 0;
     bool used_disk_spill = false;
+    std::string merged_linked_spec;
 };
 
 struct EqItem {
@@ -1097,6 +1157,12 @@ struct WeightProduct {
 
 #include "vernier_incidence.hpp"
 
+struct GenicPriorContext {
+    std::vector<uint64_t> exon_len;
+    uint64_t intergenic_bases = 0;
+    uint64_t intergenic_reads = 0;
+};
+
 static inline QuantResult run_native_quantification(
     MolAccumulator& acc,
     uint32_t n_genes,
@@ -1108,7 +1174,9 @@ static inline QuantResult run_native_quantification(
     bool compute_isoforms = false,
     const std::vector<uint32_t>& form = {},                  // by gene: 2 x its place (genes that share exons share it) + has an intron
     LinkedLayout* linked = nullptr,
-    bool which_are_cells = true
+    bool which_are_cells = true,
+    const GenicPriorContext* genic_ctx = nullptr,
+    SamCorrectionMaps* sam_maps = nullptr
 ) {
     (void)nt;
     double t0 = omp_get_wtime();
@@ -1221,6 +1289,7 @@ static inline QuantResult run_native_quantification(
                     cb_remap[src_pk] = dst_pk;
                     partner_map.put(src_pk, dst_pk);
                 }
+                qr.merged_linked_spec = linked->dump();
             }
         }
     }
@@ -1543,7 +1612,72 @@ static inline QuantResult run_native_quantification(
             }
         }
     }
+    // A barcode synthesised one base short reads P + (first UMI base): one bead or spot appears as up to four barcodes that
+    // share their first L - 1 bases and split its reads by the composition of that UMI base. Sequencing errors cannot do this:
+    // they leave one parent and small satellites. Such a family is one cell again, under the full-length barcode it was made
+    // from if exactly one is present with at least as many reads, else under its largest member.
+    U64Map shifted_base;                                       // raw cb_pk -> UMI base read as its last base
+    int64_t n_short_merged = 0;
+    if (has_umi && linked == nullptr && (!whitelist || whitelist->empty()) && acc.cb_counts.size() >= 3) {
+        struct Member { uint64_t family, pk, n; };
+        const auto family_of = [](uint64_t pk) {
+            const uint64_t len = (pk >> 58) & 31ULL;
+            return (len << 58) | (pk & ((1ULL << (2ULL * (len - 1ULL))) - 1ULL));
+        };
+        const auto standing = [&](uint64_t pk) -> uint64_t {   // reads of a barcode that is not itself an error of another
+            const auto it = acc.cb_counts.find(pk);
+            return (it == acc.cb_counts.end() || cb_remap.count(pk)) ? 0ULL : it->second;
+        };
+        std::vector<Member> members;
+        for (const auto& [pk, n] : acc.cb_counts) {
+            if ((pk >> 63) != 0 || n < 10 || ((pk >> 58) & 31ULL) < 12 || cb_remap.count(pk)) continue;
+            members.push_back({family_of(pk), pk, n});
+        }
+        std::sort(members.begin(), members.end(), [](const Member& a, const Member& b) { return std::tie(a.family, a.pk) < std::tie(b.family, b.pk); });
+        for (size_t i = 0, j; i < members.size(); i = j) {
+            uint64_t top = 0;
+            for (j = i; j < members.size() && members[j].family == members[i].family; ++j) top = std::max(top, members[j].n);
+            if (j - i < 3) continue;
+            int balanced = 0;
+            for (size_t k = i; k < j; ++k) balanced += (20ULL * members[k].n >= 3ULL * top);
+            if (balanced < 3) continue;
+            const uint64_t family = members[i].family, len = (family >> 58) & 31ULL, last = 2ULL * (len - 1ULL);
+            const uint64_t prefix = family & ((1ULL << last) - 1ULL);
+            std::vector<uint64_t> full;
+            for (uint64_t d = 0; d + 1 < len; ++d) {
+                const uint64_t low = prefix & ((1ULL << (2ULL * d)) - 1ULL), high = prefix >> (2ULL * d);
+                for (uint64_t b = 0; b < 4; ++b) {
+                    const uint64_t pk = (len << 58) | low | (b << (2ULL * d)) | (high << (2ULL * (d + 1ULL)));
+                    if (family_of(pk) != family && standing(pk) >= top) full.push_back(pk);
+                }
+            }
+            std::sort(full.begin(), full.end());
+            full.erase(std::unique(full.begin(), full.end()), full.end());
+            uint64_t canon = 0;
+            if (full.size() == 1) canon = full[0];
+            else for (size_t k = i; k < j; ++k) if (members[k].n == top) { canon = members[k].pk; break; }
+            for (uint64_t b = 0; b < 4; ++b) {
+                const uint64_t pk = family | (b << last);
+                if (standing(pk) == 0) continue;
+                shifted_base.put(pk, b);
+                if (pk != canon) { cb_remap[pk] = canon; ++n_bc_merged; ++n_short_merged; }
+            }
+        }
+        if (shifted_base.size() > 0) {
+            // Barcodes already corrected to a member carry a shifted base too: their own if they share its prefix.
+            std::vector<std::pair<uint64_t, uint64_t>> more;
+            for (const auto& [src, dst] : cb_remap) {
+                if ((src >> 63) != 0 || shifted_base.find(src)) continue;
+                const uint64_t* b = shifted_base.find(dst);
+                if (!b) continue;
+                const uint64_t len = (src >> 58) & 31ULL;
+                more.push_back({src, (len > 1 && family_of(src) == family_of(dst)) ? ((src >> (2ULL * (len - 1ULL))) & 3ULL) : *b});
+            }
+            for (const auto& [src, b] : more) shifted_base.put(src, b);
+        }
+    }
     qr.n_bc_merged = n_bc_merged;
+    qr.n_short_barcodes_merged = n_short_merged;
 
     constexpr size_t CAV_MAX_C = 128;
     const size_t umi_mode_len = has_umi
@@ -1563,6 +1697,7 @@ static inline QuantResult run_native_quantification(
         // 3. A corrected barcode may belong to another shard. Pick up those records first (few), so that every shard can be
         //    completed on its own below: its records then arrive in the order (source shard, position in it).
         constexpr uint32_t NS = MolAccumulator::N_SHARDS;
+        if (sam_maps) { sam_maps->has_umi = has_umi; sam_maps->matrix_known = true; }
         U64Map remap;
         for (const auto& [pk, to] : cb_remap) {
             uint64_t cur = to;
@@ -1571,9 +1706,21 @@ static inline QuantResult run_native_quantification(
                 if (it == cb_remap.end() || it->second == cur || it->second == pk) break;
                 cur = it->second;
             }
-            if (cur != pk) remap.put(pk, cur);
+            if (cur != pk) {
+                remap.put(pk, cur);
+                if (sam_maps) sam_maps->cb_remap[acc.decode_cb(pk)] = acc.decode_cb(cur);
+            }
         }
         std::unordered_map<uint64_t, uint64_t>().swap(cb_remap);
+        if (sam_maps) for (const auto& [pk, n] : acc.cb_counts) {
+            (void)n;
+            if (shifted_base.size() == 0) break;
+            if (const uint64_t* b = shifted_base.find(pk)) sam_maps->umi_tail[acc.decode_cb(pk)] = "ACGT"[*b & 3ULL];
+        }
+        const auto correct = [&](PackedRec& rec) {
+            if (shifted_base.size() > 0) if (const uint64_t* b = shifted_base.find(rec.cb_pk)) rec.umi_pk = append_shifted_base(rec.umi_pk, *b);
+            if (const uint64_t* to = remap.find(rec.cb_pk)) rec.cb_pk = *to;
+        };
         std::vector<std::vector<PackedRec>> moved(size_t(NS) * NS);   // [destination * NS + source]
         // Fuse barcode migration and allele-evidence histogram into one raw-shard scan.
         std::vector<uint32_t> lead(acc.gene_eq_pool.size());
@@ -1601,7 +1748,7 @@ static inline QuantResult run_native_quantification(
                     if (dst == sh) continue;
                     auto& target = moved[size_t(dst) * NS + sh];
                     target.push_back(rec);
-                    target.back().cb_pk = *to;
+                    correct(target.back());
                 }
                 for (const auto& [k, c] : mine) {
                     const size_t stripe = (k >> 16) % part.size();
@@ -1638,13 +1785,11 @@ static inline QuantResult run_native_quantification(
                     if (!acc.shard_paths[d].empty()) { std::remove(acc.shard_paths[d].c_str()); acc.shard_paths[d].clear(); }
                 } else own.swap(acc.shard_bufs[d]);
                 size_t w = 0;
-                if (remap.size() > 0) {
+                if (remap.size() > 0 || shifted_base.size() > 0) {
                     for (size_t i = 0; i < own.size(); ++i) {
                         PackedRec rec = own[i];
-                        if (const uint64_t* to = remap.find(rec.cb_pk)) {
-                            if (acc.shard_for(*to) != d) continue;
-                            rec.cb_pk = *to;
-                        }
+                        correct(rec);
+                        if (acc.shard_for(rec.cb_pk) != d) continue;
                         own[w++] = rec;
                     }
                     own.resize(w);
@@ -1691,19 +1836,58 @@ static inline QuantResult run_native_quantification(
         // and of its spliced ones, that have any read of their own.
         std::vector<double> usual(n_genes, 1.0);
         std::vector<uint64_t> lib_uniq_cells(n_genes, 0);
+        std::vector<double> eq_genic_w(acc.gene_eq_pool.size(), 1.0);
         {
+            const size_t n_eq = acc.gene_eq_pool.size();
+            auto decode_inter_ratio = [](uint8_t gq) -> double {
+                if (gq == 255) return 0.0;
+                if (gq == 0) return 1e18;
+                return std::exp2(double(255 - gq) / 24.0) - 1.0;
+            };
             std::vector<uint8_t> own(n_genes, 0);
-            std::vector<uint64_t> reads(acc.gene_eq_pool.size(), 0);           // that suit each set of genes
+            std::vector<uint64_t> gene_own_ex(n_genes, 0);
+            std::vector<uint64_t> reads(n_eq, 0);           // that suit each set of genes
             std::vector<std::vector<std::pair<uint64_t, uint32_t>>> shard_uniq(MolAccumulator::N_SHARDS);
             std::vector<size_t> shard_compact_at(MolAccumulator::N_SHARDS, 131072U);
+            struct MolKey {
+                uint64_t cb;
+                uint64_t umi;
+                uint32_t g;
+                bool operator<(const MolKey& o) const {
+                    if (cb != o.cb) return cb < o.cb;
+                    if (umi != o.umi) return umi < o.umi;
+                    return g < o.g;
+                }
+                bool operator==(const MolKey& o) const { return cb == o.cb && umi == o.umi && g == o.g; }
+            };
+            std::vector<std::vector<MolKey>> shard_own_mols(has_umi ? MolAccumulator::N_SHARDS : 0);
+            std::vector<size_t> shard_mol_compact(has_umi ? MolAccumulator::N_SHARDS : 0, 1048576U);
+            uint64_t total_own_ex_reads = 0;
+            uint64_t total_own_ex_mols = 0;
             acc.for_each_raw_shard(nt, [&](uint32_t sh, const PackedRec* r, size_t n) {
                 auto& uniq_pairs = shard_uniq[sh];
                 size_t& compact_at = shard_compact_at[sh];
+                uint64_t loc_own_reads = 0;
                 for (size_t i = 0; i < n; ++i) {
                     const auto& g = acc.gene_eq_pool[r[i].g_eq_id];
                     if (g.size() > 1) __atomic_fetch_add(&reads[r[i].g_eq_id], uint64_t(1), __ATOMIC_RELAXED);
                     else if (g.size() == 1 && SourceTest::kept(r[i].evidence(), allele[g[0]], 0.5)) {
                         __atomic_store_n(&own[g[0]], uint8_t(1), __ATOMIC_RELAXED);
+                        if (acc.gene_eq_meta[r[i].g_eq_id].genic_q8 == 255 && r[i].status() != 1) {
+                            ++loc_own_reads;
+                            if (has_umi) {
+                                auto& sm = shard_own_mols[sh];
+                                size_t& mc = shard_mol_compact[sh];
+                                sm.push_back({r[i].cb_pk, r[i].umi_pk, g[0]});
+                                if (sm.size() >= mc) {
+                                    std::sort(sm.begin(), sm.end());
+                                    sm.erase(std::unique(sm.begin(), sm.end()), sm.end());
+                                    mc = std::max<size_t>(1048576U, sm.size() * 2U);
+                                }
+                            } else {
+                                __atomic_fetch_add(&gene_own_ex[g[0]], uint64_t(1), __ATOMIC_RELAXED);
+                            }
+                        }
                         uniq_pairs.push_back({r[i].cb_pk, g[0]});
                         if (uniq_pairs.size() >= compact_at) {
                             std::sort(uniq_pairs.begin(), uniq_pairs.end());
@@ -1712,14 +1896,62 @@ static inline QuantResult run_native_quantification(
                         }
                     }
                 }
+                if (loc_own_reads) __atomic_fetch_add(&total_own_ex_reads, loc_own_reads, __ATOMIC_RELAXED);
             }, [&](uint32_t sh) {
                 auto& uniq_pairs = shard_uniq[sh];
-                if (uniq_pairs.empty()) return;
-                std::sort(uniq_pairs.begin(), uniq_pairs.end());
-                uniq_pairs.erase(std::unique(uniq_pairs.begin(), uniq_pairs.end()), uniq_pairs.end());
-                for (const auto& [cb, gi] : uniq_pairs) __atomic_fetch_add(&lib_uniq_cells[gi], uint64_t(1), __ATOMIC_RELAXED);
-                std::vector<std::pair<uint64_t, uint32_t>>().swap(uniq_pairs);
+                if (!uniq_pairs.empty()) {
+                    std::sort(uniq_pairs.begin(), uniq_pairs.end());
+                    uniq_pairs.erase(std::unique(uniq_pairs.begin(), uniq_pairs.end()), uniq_pairs.end());
+                    for (const auto& [cb, gi] : uniq_pairs) __atomic_fetch_add(&lib_uniq_cells[gi], uint64_t(1), __ATOMIC_RELAXED);
+                    std::vector<std::pair<uint64_t, uint32_t>>().swap(uniq_pairs);
+                }
+                if (has_umi) {
+                    auto& sm = shard_own_mols[sh];
+                    if (!sm.empty()) {
+                        std::sort(sm.begin(), sm.end());
+                        sm.erase(std::unique(sm.begin(), sm.end()), sm.end());
+                        __atomic_fetch_add(&total_own_ex_mols, uint64_t(sm.size()), __ATOMIC_RELAXED);
+                        for (const auto& mk : sm) __atomic_fetch_add(&gene_own_ex[mk.g], uint64_t(1), __ATOMIC_RELAXED);
+                        std::vector<MolKey>().swap(sm);
+                    }
+                }
             });
+            // Scale-matched empirical-Bayes genic-vs-intergenic posterior:
+            // Both gene_own_ex and intergenic counts live on the exact same molecule scale
+            // (distinct (cb, umi, gene) molecules for UMI assays; raw reads for non-UMI assays).
+            const bool have_ctx = (genic_ctx && genic_ctx->exon_len.size() == n_genes);
+            const double dup_factor = (has_umi && total_own_ex_mols > 0)
+                ? std::max(1.0, double(total_own_ex_reads) / double(total_own_ex_mols))
+                : 1.0;
+            const double intergenic_mols = have_ctx ? (double(genic_ctx->intergenic_reads) / dup_factor) : 0.0;
+            const double lam_out = (have_ctx && genic_ctx->intergenic_bases > 0)
+                ? ((intergenic_mols + 1.0) / double(genic_ctx->intergenic_bases)) : 0.0;
+            for (size_t id = 0; id < n_eq; ++id) {
+                const auto& meta = acc.gene_eq_meta[id];
+                if (meta.genic_q8 == 255) { eq_genic_w[id] = 1.0; continue; }
+                if (meta.genic_q8 == 0) { eq_genic_w[id] = 0.0; continue; }
+                const double r_ig = decode_inter_ratio(meta.genic_q8);
+                if (!have_ctx || lam_out <= 0.0) {
+                    eq_genic_w[id] = 1.0 / (1.0 + r_ig);
+                    continue;
+                }
+                const auto& gv = acc.gene_eq_pool[id];
+                double lam_sum = 0.0;
+                size_t n_valid = 0;
+                for (size_t j = 0; j < gv.size(); ++j) {
+                    const uint32_t gg = gv[j];
+                    if (gg >= n_genes) continue;
+                    const bool is_in = (!meta.masks.empty() && j < meta.masks.size())
+                        ? (((meta.masks[j] & 2U) != 0) && ((meta.masks[j] & 1U) == 0)) : false;
+                    const double lam_g = is_in
+                        ? lam_out
+                        : (lam_out + double(gene_own_ex[gg]) / double(std::max<uint64_t>(1, genic_ctx->exon_len[gg])));
+                    lam_sum += lam_g;
+                    ++n_valid;
+                }
+                const double lam_mean = (n_valid > 0) ? (lam_sum / double(n_valid)) : lam_out;
+                eq_genic_w[id] = lam_mean / (lam_mean + lam_out * r_ig);
+            }
             if (form.size() == n_genes) {
             // A copy lies elsewhere than its parent. A gene annotated as one exon whose reads suit a spliced gene in the same
             // place (the constant segments of immunoglobulins), more often than one elsewhere, is no copy.
@@ -1775,11 +2007,27 @@ static inline QuantResult run_native_quantification(
         qr.X_amb.n_cols = n_genes; qr.X_amb.indptr.push_back(0);
         if (compute_isoforms) { qr.X_iso.n_cols = n_txs; qr.X_iso.indptr.push_back(0); }
 
+        // Primers and adapters that reach the sequencer without a barcode are read as one, and the bases after them as its
+        // UMI. Molecules of a cell have random UMIs; those of a primer window all continue with the next bases of the primer.
+        // The composition of every UMI position is kept for barcodes whose first one hardly varies.
+        struct FixedUmi { uint64_t cb_pk = 0; float umis = 0.0f; uint32_t n[20][4]{}; };
+        const bool find_oligos = has_umi && umi_mode_len >= 6 && linked == nullptr && (!whitelist || whitelist->empty());
+        constexpr uint32_t OLIGO_MIN_MOLS = 8;
+        const auto fixed_base = [](const uint32_t (&n)[4]) -> int {   // the base that 4 of 5 molecules share, or -1
+            const uint64_t all = uint64_t(n[0]) + n[1] + n[2] + n[3];
+            for (int b = 0; b < 4; ++b) if (all >= OLIGO_MIN_MOLS && 5ULL * n[b] >= 4ULL * all) return b;
+            return -1;
+        };
+        struct UmiComposition { uint64_t n[20][4]{}; };
+        std::vector<UmiComposition> tls_umi(static_cast<size_t>(n_th_slots));
+        std::vector<FixedUmi> fixed_umis;
+
         struct CellOut {
             std::string name;
             int64_t n_reads = 0;
             float tot_umis = 0.0f, spl_frac = 0.0f, uns_frac = 0.0f, mean_pep = 0.0f;
             std::vector<std::pair<uint32_t, float>> tot, spl, uns, amb, iso, sure;
+            std::unique_ptr<FixedUmi> fixed;
         };
 
         // The next shard is loaded while the cells of the current one are being quantified.
@@ -1858,7 +2106,7 @@ static inline QuantResult run_native_quantification(
                             for (size_t j = 0; j < gv.size(); ++j) mk.layers[j] = mask_to_layer(meta.masks[j]);
                         }
                         if (gv.size() > 1 && !meta.weights.empty()) mk.weights = meta.weights;
-                        const double gw = (meta.genic_q8 == 255) ? 1.0 : (double(meta.genic_q8) / 255.0);
+                        const double gw = eq_genic_w[rec.g_eq_id];
                         if (gw > 0.0) {
                             eq_tot[std::move(mk)] += gw;
                             if (compute_isoforms && rec.t_eq_id != UINT32_MAX) eq_tx[acc.tx_eq_pool[rec.t_eq_id]] += gw;
@@ -1964,6 +2212,14 @@ static inline QuantResult run_native_quantification(
                         }
 
                         if (best_m != UINT32_MAX) {
+                            if (sam_maps && pm.umi_pk != mols[best_m].umi_pk) {
+                                std::string raw_u = acc.decode_umi(pm.umi_pk);
+                                std::string par_u = acc.decode_umi(mols[best_m].umi_pk);
+                                std::lock_guard<std::mutex> lk(sam_maps->mu);
+                                for (uint32_t g_u : pm.g_union) {
+                                    sam_maps->umi_remap[{co.name, g_u, raw_u}] = par_u;
+                                }
+                            }
                             graph.absorb(best_m, pm);
                         } else {
                             uint32_t mid = static_cast<uint32_t>(mols.size());
@@ -2028,15 +2284,25 @@ static inline QuantResult run_native_quantification(
                     auto& simple = graph.simple;
                     auto& used = graph.used;
                     used.clear(); simple.resize(n_genes);
+                    if (find_oligos) {
+                        FixedUmi f;
+                        for (const auto& m : mols) if ((m.umi_pk >> 63) == 0) {
+                            const size_t len = std::min<size_t>(umi_mode_len, static_cast<size_t>((m.umi_pk >> 58) & 31ULL));
+                            for (size_t p = 0; p < len; ++p) ++f.n[p][(m.umi_pk >> (2 * p)) & 3ULL];
+                        }
+                        auto& all = tls_umi[static_cast<size_t>(omp_get_thread_num())];
+                        for (size_t p = 0; p < umi_mode_len; ++p) for (int b = 0; b < 4; ++b) all.n[p][b] += f.n[p][b];
+                        if (fixed_base(f.n[0]) >= 0 && co.name.size() >= 12 && pack_dna_inline(co.name, f.cb_pk)) co.fixed = std::make_unique<FixedUmi>(f);
+                    }
                     for (const auto& m : mols) {
                         bool all_full_genic = true;
-                        uint64_t gq_sum = 0;
+                        double gw_sum = 0.0;
                         for (size_t ri : m.rec_ids) {
-                            const uint8_t gq = acc.gene_eq_meta[b_recs[ri].g_eq_id].genic_q8;
-                            if (gq != 255) all_full_genic = false;
-                            gq_sum += gq;
+                            const uint32_t id = b_recs[ri].g_eq_id;
+                            if (acc.gene_eq_meta[id].genic_q8 != 255) all_full_genic = false;
+                            gw_sum += eq_genic_w[id];
                         }
-                        const double mol_w = all_full_genic ? 1.0 : (double(gq_sum) / (255.0 * double(std::max<size_t>(1, m.rec_ids.size()))));
+                        const double mol_w = all_full_genic ? 1.0 : (gw_sum / double(std::max<size_t>(1, m.rec_ids.size())));
                         if (mol_w <= 0.0) continue;
                         if (!compute_isoforms && m.g_union.size() == 1) {
                             const auto gene = m.g_union[0];
@@ -2098,21 +2364,52 @@ static inline QuantResult run_native_quantification(
                             if (meta.weights.size() == mk.genes.size()) mk.weights = meta.weights;
                         } else {
                             const size_t ng = g_final.size();
+                            const bool has_f = (form.size() == n_genes);
                             std::vector<uint8_t> cmask(ng, 0);
                             std::vector<WeightProduct> products(ng);
+                            std::vector<uint8_t> r_cond;
                             bool weighted = false;
-                            for (size_t ri : m.rec_ids) {
+                            for (size_t ri_idx = 0; ri_idx < m.rec_ids.size(); ++ri_idx) {
+                                const size_t ri = m.rec_ids[ri_idx];
                                 const auto& rec = b_recs[ri];
                                 const auto& gv = acc.gene_eq_pool[rec.g_eq_id];
                                 const auto& meta = acc.gene_eq_meta[rec.g_eq_id];
                                 const bool use = meta.weights.size() == gv.size();
+                                if (use && r_cond.empty()) r_cond.assign(m.rec_ids.size() * ng, 255);
                                 weighted |= use;
+                                // Conditional per-locus renormalization: when multi-read molecule intersection rules out
+                                // an overlapping nested gene (e.g. a short snoRNA), restore each locus's alignment weight
+                                // `loc_top` onto the surviving `g_final` gene(s) of that locus (`w * loc_top / surv_top`).
+                                const bool subset_loci = (use && has_f && gv.size() > ng);
                                 size_t ig = 0;
                                 for (size_t j = 0; j < ng; ++j) {
                                     while (ig < gv.size() && gv[ig] < g_final[j]) ++ig;
                                     const bool present = ig < gv.size() && gv[ig] == g_final[j];
                                     if (present) cmask[j] |= (meta.masks.size() == gv.size()) ? meta.masks[ig] : static_cast<uint8_t>(1u << std::min<uint32_t>(2, rec.status()));
-                                    if (use) products[j].multiply(present ? meta.weights[ig] : 255);
+                                    if (use) {
+                                        uint8_t w_eff = present ? meta.weights[ig] : 255;
+                                        if (present && subset_loci) {
+                                            const uint32_t loc_j = form[g_final[j]] >> 1;
+                                            uint8_t loc_top = w_eff, surv_top = w_eff;
+                                            for (size_t x = 0; x < gv.size(); ++x) {
+                                                if ((form[gv[x]] >> 1) == loc_j && meta.weights[x] > loc_top) loc_top = meta.weights[x];
+                                            }
+                                            if (loc_top > surv_top) {
+                                                for (size_t j2 = 0; j2 < ng; ++j2) {
+                                                    if ((form[g_final[j2]] >> 1) != loc_j) continue;
+                                                    const auto it2 = std::lower_bound(gv.begin(), gv.begin() + static_cast<ptrdiff_t>(gv.size()), g_final[j2]);
+                                                    if (it2 != gv.end() && *it2 == g_final[j2]) {
+                                                        surv_top = std::max(surv_top, meta.weights[size_t(it2 - gv.begin())]);
+                                                    }
+                                                }
+                                                if (loc_top > surv_top && surv_top > 0) {
+                                                    w_eff = static_cast<uint8_t>(std::clamp<uint32_t>((uint32_t(w_eff) * uint32_t(loc_top) + (surv_top >> 1)) / uint32_t(surv_top), 1U, 255U));
+                                                }
+                                            }
+                                        }
+                                        r_cond[ri_idx * ng + j] = w_eff;
+                                        products[j].multiply(w_eff);
+                                    }
                                 }
                             }
                             mk.genes = std::move(g_final);
@@ -2120,12 +2417,7 @@ static inline QuantResult run_native_quantification(
                             for (size_t j = 0; j < ng; ++j) mk.layers[j] = cmask[j] ? mask_to_layer(cmask[j]) : uint8_t(2);
                             if (weighted) {
                                 mk.weights = WeightProduct::relative(products, m.rec_ids.size(), [&](size_t i, size_t j) -> uint8_t {
-                                    const auto id = b_recs[m.rec_ids[i]].g_eq_id;
-                                    const auto& gv = acc.gene_eq_pool[id];
-                                    const auto& weights = acc.gene_eq_meta[id].weights;
-                                    if (weights.size() != gv.size()) return 255;
-                                    const auto it = std::lower_bound(gv.begin(), gv.end(), mk.genes[j]);
-                                    return it != gv.end() && *it == mk.genes[j] ? weights[size_t(it - gv.begin())] : 255;
+                                    return r_cond[i * ng + j];
                                 });
                             }
                         }
@@ -2293,6 +2585,7 @@ static inline QuantResult run_native_quantification(
                     for (const auto& [t, v] : t_tot) co.iso.push_back({t, static_cast<float>(v)});
                 }
                 co.tot_umis = static_cast<float>(tot_u);
+                if (co.fixed) co.fixed->umis = co.tot_umis;
                 co.spl_frac = static_cast<float>(spl_u / std::max(1.0, tot_u));
                 co.uns_frac = static_cast<float>(uns_u / std::max(1.0, tot_u));
             }
@@ -2305,11 +2598,13 @@ static inline QuantResult run_native_quantification(
             // Append this shard's cells directly to final CSRs and immediately free shard memory!
             for (size_t ci = 0; ci < n_sh_cells; ++ci) {
                 auto& co = sh_outs[ci];
+                if (sam_maps && (!whitelist || whitelist->empty() || whitelist->count(co.name))) sam_maps->valid_cbs.insert(co.name);
                 qr.obs_names.push_back(std::move(co.name));
                 qr.obs_reads.push_back(co.n_reads);
                 qr.obs_umis.push_back(co.tot_umis);
                 qr.obs_genes.push_back(static_cast<int64_t>(co.tot.size()));
                 qr.obs_pep.push_back(co.mean_pep);
+                if (co.fixed) fixed_umis.push_back(*co.fixed);
             }
             auto append = [&](CSRMatrix& X, std::vector<std::pair<uint32_t, float>> CellOut::* part) {
                 const size_t row0 = X.indptr.size() - 1;
@@ -2331,6 +2626,75 @@ static inline QuantResult run_native_quantification(
             if (compute_isoforms) append(qr.X_iso, &CellOut::iso);
             if (loader.th.joinable()) loader.th.join();
             std::swap(cur_sh, next_sh);
+        }
+        // A barcode is a primer window when two or more leading UMI bases are fixed and their G statistic against the
+        // library's own composition at the same positions, less 3 ln(molecules) for each composition fitted, exceeds 60
+        // (p < 1e-12 for a cell, however many positions). What every barcode of the library shares there counts for nothing.
+        // Barcode and fixed bases together spell the primer, and its further windows are found from there. The last one ends
+        // where the primer does, so random bases follow it as they follow a cell. But a cell's own barcode ends such a sequence
+        // too, when a read of it starts a few bases early: the window is then the source of those reads and outnumbers them,
+        // where the end of a primer does not outnumber the primer.
+        if (!fixed_umis.empty()) {
+            double lib[20][4];
+            for (size_t p = 0; p < umi_mode_len; ++p) {
+                double all = 0.0;
+                for (int b = 0; b < 4; ++b) { lib[p][b] = 1.0; for (const auto& t : tls_umi) lib[p][b] += double(t.n[p][b]); all += lib[p][b]; }
+                for (int b = 0; b < 4; ++b) lib[p][b] /= all;
+            }
+            U64Map with_fixed, oligo;                          // cb_pk -> position in fixed_umis; -> most molecules it may have
+            std::vector<uint64_t> todo;
+            for (size_t i = 0; i < fixed_umis.size(); ++i) {
+                const auto& f = fixed_umis[i];
+                with_fixed.put(f.cb_pk, i);
+                double g = 0.0;
+                size_t k = 0;
+                for (; k < umi_mode_len && fixed_base(f.n[k]) >= 0; ++k) {
+                    const double all = double(uint64_t(f.n[k][0]) + f.n[k][1] + f.n[k][2] + f.n[k][3]);
+                    g -= 3.0 * std::log(all);
+                    for (int b = 0; b < 4; ++b) if (f.n[k][b]) g += 2.0 * double(f.n[k][b]) * std::log(double(f.n[k][b]) / (all * lib[k][b]));
+                }
+                if (k >= 2 && g > 60.0) { oligo.put(f.cb_pk, UINT64_MAX); todo.push_back(f.cb_pk); }
+            }
+            while (!todo.empty()) {
+                uint64_t pk = todo.back(); todo.pop_back();
+                const auto& f = fixed_umis[static_cast<size_t>(*with_fixed.find(pk))];
+                const uint64_t len = (pk >> 58) & 31ULL, bases = (1ULL << (2ULL * len)) - 1ULL;
+                for (size_t k = 0; k < umi_mode_len; ++k) {
+                    const int b = fixed_base(f.n[k]);
+                    if (b < 0) break;
+                    pk = (len << 58) | ((pk & bases) >> 2) | (uint64_t(b) << (2ULL * (len - 1ULL)));
+                    const uint64_t* known = oligo.find(pk);
+                    if (with_fixed.find(pk)) { if (!known) { oligo.put(pk, UINT64_MAX); todo.push_back(pk); } }
+                    else oligo.put(pk, std::max<uint64_t>(known ? *known : 0ULL, static_cast<uint64_t>(std::llround(double(f.umis)))));
+                }
+            }
+            const size_t n_all = qr.obs_names.size();
+            std::vector<uint8_t> out(n_all, 0);
+            for (size_t ci = 0; ci < n_all; ++ci) {
+                uint64_t pk = 0;
+                if (oligo.size() == 0 || !pack_dna_inline(qr.obs_names[ci], pk)) continue;
+                const uint64_t* most = oligo.find(pk);
+                if (most && (*most == UINT64_MAX || double(qr.obs_umis[ci]) <= double(*most))) { out[ci] = 1; ++qr.n_oligo_barcodes_filtered; }
+            }
+            if (qr.n_oligo_barcodes_filtered > 0) {
+                const auto drop_rows = [&](CSRMatrix& X) {
+                    size_t row = 0; int64_t at = 0;
+                    for (size_t ci = 0; ci < n_all; ++ci) {
+                        const int64_t from = X.indptr[ci], to = X.indptr[ci + 1];
+                        if (out[ci]) continue;
+                        for (int64_t i = from; i < to; ++i, ++at) { X.indices[size_t(at)] = X.indices[size_t(i)]; X.data[size_t(at)] = X.data[size_t(i)]; }
+                        X.indptr[row++] = at - (to - from);
+                    }
+                    X.indptr[row] = at; X.indptr.resize(row + 1);
+                    X.indices.resize(size_t(at)); X.data.resize(size_t(at));
+                };
+                for (CSRMatrix* X : {&qr.X_tot, &qr.X_spl, &qr.X_uns, &qr.X_amb}) drop_rows(*X);
+                if (which_are_cells) drop_rows(X_sure);
+                if (compute_isoforms) drop_rows(qr.X_iso);
+                if (sam_maps) for (size_t ci = 0; ci < n_all; ++ci) if (out[ci]) sam_maps->valid_cbs.erase(qr.obs_names[ci]);
+                const auto drop = [&](auto& v) { size_t w = 0; for (size_t ci = 0; ci < n_all; ++ci) if (!out[ci]) { if (w != ci) v[w] = std::move(v[ci]); ++w; } v.resize(w); };
+                drop(qr.obs_names); drop(qr.obs_reads); drop(qr.obs_umis); drop(qr.obs_genes); drop(qr.obs_pep);
+            }
         }
     }
 
@@ -2428,6 +2792,18 @@ static inline QuantResult run_native_quantification(
     }
     qr.obs_is_cell.resize(n_cells);
     for (size_t i = 0; i < n_cells; ++i) qr.obs_is_cell[i] = (qr.obs_p_cell[i] >= 0.5f) ? 1 : 0;
+    if (sam_maps && !sam_maps->umi_remap.empty()) {
+        for (auto& kv : sam_maps->umi_remap) {
+            std::string cur = kv.second;
+            for (int hop = 0; hop < 16; ++hop) {
+                SamUmiKey nxt{kv.first.cb, kv.first.gene_idx, cur};
+                auto it = sam_maps->umi_remap.find(nxt);
+                if (it == sam_maps->umi_remap.end() || it->second == cur || it->second == kv.first.raw_umi) break;
+                cur = it->second;
+            }
+            kv.second = std::move(cur);
+        }
+    }
     qr.quant_sec = omp_get_wtime() - t0;
     return qr;
 }

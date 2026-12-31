@@ -241,7 +241,7 @@ def _deconvolve_barcodes_whitelist_free(
             ov = len(child_mols & pm)
             if ov > 0:
                 n_tot_p = max(1, len(pm))
-                q_dup = min(0.95, max(0.05, 1.0 - math.exp(-float(n_p) / float(n_tot_p))))
+                q_dup = min(0.95, max(0.05, 1.0 - float(n_tot_p) / float(max(n_p, 1))))
                 lbf_mol = 0.0
                 for gk, u in child_mols:
                     n_pg = pg.get(gk, 0)

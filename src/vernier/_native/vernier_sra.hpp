@@ -39,6 +39,9 @@ static inline bool is_sra_file_path(const std::string& path) {
     return f.gcount() == 8 && std::memcmp(hdr, "NCBI.sra", 8) == 0;
 }
 
+// A library this machine lacks says nothing about the input: kept apart from errors in the archive itself.
+struct MissingDependency : std::runtime_error { using std::runtime_error::runtime_error; };
+
 // Runtime dlopen() wrapper for libncbi-vdb (NCBI Public Domain).
 struct VdbLib {
     using rc_t = uint32_t;
@@ -151,7 +154,7 @@ struct VdbLib {
                 (last_dlerr.empty() ? std::string("library not found") : last_dlerr) +
                 "). Install ncbi-vdb (e.g. `conda install -c bioconda ncbi-vdb` or `apt install libncbi-vdb-dev`) "
                 "or set VERNIER_VDB_LIB=/path/to/libncbi-vdb.so.3 (or unpack to FASTQ with fasterq-dump).";
-            throw std::runtime_error(init_err);
+            throw MissingDependency(init_err);
         }
 
         auto load_sym = [&](const char* name) -> void* {

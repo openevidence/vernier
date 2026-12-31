@@ -109,7 +109,7 @@ inline PilotLayout read_pilot(const std::vector<std::vector<std::string>>& spots
             }
         }
     }
-    PacketTeam team(nt);
+    PacketTeam team(nt, true);
     struct TeamGuard {
         PacketTeam* prev;
         explicit TeamGuard(PacketTeam* t) : prev(layout::current_team()) { layout::current_team() = t; }
@@ -228,6 +228,11 @@ inline PilotLayout read_pilot(const std::vector<std::vector<std::string>>& spots
         }
     }
     if (ok_fit && l.told >= HALF) {
+        if (!l.parts.empty()) {
+            o.name.clear();
+            for (const auto& pt_l : l.parts) o.name.push_back({pt_l.a, pt_l.b});
+            if (l.ub > l.ua) o.index = {l.ua, l.ub};
+        }
         o.linked = l.dump();
         o.placed = l.told;
         int max_jl = raw_w;

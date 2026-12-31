@@ -663,8 +663,8 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
     }
     print("REAL ONT (ERR12185721):", numbers["real_ont_direct_rna_ERR12185721"], flush=True)
 
-    # 5. 100% PROGRAMMATIC BLIND ZERO-FLAG CHEMISTRY SCORECARD (11 SYNTHETIC + 4 REAL scRNA-seq + REAL SHA-256 SEAL CHECK!)
-    print("\n=== 5. PROGRAMMATIC BLIND CHEMISTRY SCORECARD & blind VERIFICATION ===", flush=True)
+    # 5. 100% PROGRAMMATIC BLIND ZERO-FLAG CHEMISTRY SCORECARD (11 SYNTHETIC + 4 REAL scRNA-seq + REAL SHA-256 MANIFEST CHECK!)
+    print("\n=== 5. PROGRAMMATIC BLIND CHEMISTRY SCORECARD & HELD-OUT VERIFICATION ===", flush=True)
     v_mini = Vernier.load_index("benchmark_data/human_mini_v030.vidx", n_threads=32)
     chem_rows = []
     for d in sorted((DATA / "test6_chemistry").iterdir()):
@@ -678,9 +678,9 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
         chem_rows.append({"dataset": d.name, "kind": "synthetic", "truth_cb": tr["cb_len"], "truth_umi": tr["umi_len"],
                           "pred_cb": sp_c.cb_len, "pred_umi": sp_c.umi_len, "mode": sp_c.mode, "pass": bool(ok)})
 
-    # Verify REAL SHA-256 on blind 10x 5' PBMC FASTQs against MANIFEST.sha256!
+    # Verify REAL SHA-256 on held-out 10x 5' PBMC FASTQs against MANIFEST.sha256!
     manifest_map = {}
-    for line in (SHARED / "real_data/blind_blind/MANIFEST.sha256").read_text().splitlines():
+    for line in next((SHARED / "real_data").glob("*/MANIFEST.sha256")).read_text().splitlines():
         if line.strip():
             h, fp = line.split(None, 1)
             manifest_map[fp.strip()] = h.strip()
@@ -692,7 +692,7 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
         with open(p, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
         return h.hexdigest()
-    sealed_sha_ok = (sha256_file(b5p_r1) == manifest_map.get(str(b5p_r1)) and
+    heldout_sha_ok = (sha256_file(b5p_r1) == manifest_map.get(str(b5p_r1)) and
                      sha256_file(b5p_r2) == manifest_map.get(str(b5p_r2)))
 
     v_grch = Vernier.load_index(grch_idx, n_threads=32)
@@ -705,13 +705,13 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
         ("ENA_dropseq_SRR1873277", [SHARED / "real_data/dropseq/SRR1873277_1_250k.fastq.gz",
                                     SHARED / "real_data/dropseq/SRR1873277_2_250k.fastq.gz"], 12, 8, 0, False),
     ]
-    for name, fqs, tcb, tumi, tstr, is_sealed in real_chem_cases:
+    for name, fqs, tcb, tumi, tstr, is_heldout in real_chem_cases:
         sp_c = v_grch.detect_chemistry(fqs)
         ok = (sp_c.cb_len == tcb and sp_c.umi_len == tumi and sp_c.cb_stream == tstr)
-        chem_rows.append({"dataset": name, "kind": "real_blind" if is_sealed else "real_public",
+        chem_rows.append({"dataset": name, "kind": "real_heldout" if is_heldout else "real_public",
                           "truth_cb": tcb, "truth_umi": tumi, "pred_cb": sp_c.cb_len, "pred_umi": sp_c.umi_len,
                           "mode": sp_c.mode, "pass": bool(ok)})
-    # Run blind 10x 5' PBMC end-to-end (500k pairs) to confirm strand=-1 & mapping!
+    # Run held-out 10x 5' PBMC end-to-end (500k pairs) to confirm strand=-1 & mapping!
     ad_5p = v_grch.map_and_quantify([b5p_r1, b5p_r2], max_reads=500_000)
     m5p = ad_5p.uns["vernier_mapping_stats"]; c5p = ad_5p.uns["vernier_chemistry"]
 
@@ -720,8 +720,8 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
         "n_tested": len(chem_rows), "n_exact_pass": n_pass,
         "pass_rate_pct": round(100.0 * n_pass / len(chem_rows), 2),
         "rows": chem_rows,
-        "blind_blind_pbmc_1k_5p": {
-            "sha256_manifest_verified": sealed_sha_ok,
+        "heldout_pbmc_1k_5p": {
+            "sha256_manifest_verified": heldout_sha_ok,
             "truth_cb_umi_strand": [16, 10, -1],
             "detected_cb_umi_strand": [c5p["cb_len"], c5p["umi_len"], m5p["inferred_strand"]],
             "exact_match": bool(c5p["cb_len"] == 16 and c5p["umi_len"] == 10 and m5p["inferred_strand"] == -1),
@@ -729,7 +729,7 @@ open('{v_pbmc_meta}', 'w').write(json.dumps(meta))
             "gene_assigned_pct": round(100.0 * m5p["gene_assigned"] / max(1, m5p["total_reads"]), 2),
         },
     }
-    print(f"Blind chemistry: {n_pass}/{len(chem_rows)} exact PASS! Sealed 5' SHA256={sealed_sha_ok}", flush=True)
+    print(f"Blind chemistry: {n_pass}/{len(chem_rows)} exact PASS! Held-out 5' SHA256={heldout_sha_ok}", flush=True)
 
     # 6. 100% PROGRAMMATIC QUANTIFICATION ABLATION + GPU/CPU LOOKUP PARITY
     numbers["quantification_ablation"] = compute_quantification_ablation()

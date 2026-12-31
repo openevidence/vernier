@@ -59,16 +59,16 @@ class Vernier:
     @classmethod
     def load_index(cls, index_path: str | Path, n_threads: int = 0) -> "Vernier":
         idx = NativeIndex()
-        idx.load(index_path)
+        idx.load(index_path, n_threads=n_threads)
         return cls(idx, n_threads=n_threads, index_sha256=hash_index_sources(index_path=index_path))
 
     def stats(self) -> dict:
         return self.index.stats()
 
     @staticmethod
-    def detect_chemistry(fastq_paths: str | Path | Sequence[str | Path], max_reads: int = 160000) -> ChemistrySpec:
+    def detect_chemistry(fastq_paths: str | Path | Sequence[str | Path], max_reads: int = 160000, n_threads: int = 0) -> ChemistrySpec:
         """The layout of a library, see `infer_chemistry`. No index is needed for it."""
-        return infer_chemistry([fastq_paths] if isinstance(fastq_paths, (str, Path)) else fastq_paths, max_reads=max_reads)
+        return infer_chemistry([fastq_paths] if isinstance(fastq_paths, (str, Path)) else fastq_paths, max_reads=max_reads, n_threads=n_threads)
 
     @staticmethod
     def resolve_chemistry(
@@ -78,6 +78,7 @@ class Vernier:
         seqspec: str | Path | None = None,
         layout_from: str | Path | dict[str, Any] | None = None,
         allow_unbarcoded: bool = False,
+        n_threads: int = 0,
         detect_fn=None,
     ) -> ChemistrySpec:
         if chemistry is not None:
@@ -123,7 +124,16 @@ class Vernier:
                         )
                 except OSError:
                     pass
-        chem = (detect_fn or Vernier.detect_chemistry)(sra_path if is_sra else detect_pair)
+        inp_det = sra_path if is_sra else detect_pair
+        if detect_fn is None:
+            chem = Vernier.detect_chemistry(inp_det, n_threads=n_threads)
+        else:
+            import inspect as _inspect
+            _params = _inspect.signature(detect_fn).parameters
+            if "n_threads" in _params or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _params.values()):
+                chem = detect_fn(inp_det, n_threads=n_threads)
+            else:
+                chem = detect_fn(inp_det)
         if is_sra and chem.mode == "single_end_no_cb" and not allow_unbarcoded:
             raise UnresolvedChemistryError(
                 "VERNIER detected only one biological read segment with no cell barcode in this .sra archive. "
@@ -133,7 +143,7 @@ class Vernier:
         if chem.mode == "long_read_no_cb" and not allow_unbarcoded:
             raise UnresolvedChemistryError(
                 "VERNIER could not resolve a cell barcode in long-read input (mode=long_read_no_cb, cb_len=0). "
-                "Refusing to write a 1-cell pseudobulk matrix; pass an explicit ChemistrySpec, --seqspec, "
+                "Refusing to write a 1-cell pseudobulk matrix; pass an explicit ChemistrySpec, --seqspec, --layout-from, "
                 "or allow_unbarcoded=True (--allow-unbarcoded) if this run is intentionally bulk/unbarcoded.",
                 status="no_barcode_long_read", exit_code=3, diagnostics={"inferred_layout": chem.to_dict()},
             )
@@ -157,7 +167,7 @@ class Vernier:
             )
             raise UnresolvedChemistryError(
                 f"VERNIER found cell barcodes but no gene expression: {what} (umi_len={chem.umi_len}, cdna_median_len={chem.cdna_median_len}). "
-                "Refusing to map phantom cells; pass an explicit ChemistrySpec, --seqspec, or allow_unbarcoded=True (--allow-unbarcoded) to override.",
+                "Refusing to map phantom cells; pass an explicit ChemistrySpec, --seqspec, --layout-from, or allow_unbarcoded=True (--allow-unbarcoded) to override.",
                 status="atac_or_short_tag_only", exit_code=3,
                 diagnostics={"inferred_layout": chem.to_dict(), "cdna_median_len": chem.cdna_median_len},
             )
@@ -184,6 +194,8 @@ class Vernier:
         if protocol_strand not in strand_map:
             raise ValueError(f"Unknown protocol_strand={protocol_strand!r}")
         p_strand = strand_map[protocol_strand]
+        if emit_shards is not None and str(out_sam or "").strip():
+            raise ValueError("emit_shards and out_sam cannot be combined in a single call; omit emit_shards when writing SAM/BAM.")
 
         is_sra = False
         sra_path: Path | None = None
@@ -229,7 +241,8 @@ class Vernier:
                 raise ValueError(f"Invalid spot_range={spot_range!r}; require 0 <= START < END")
 
         chem = Vernier.resolve_chemistry(
-            fastq_paths, chemistry=chemistry, seqspec=seqspec, layout_from=layout_from, allow_unbarcoded=allow_unbarcoded, detect_fn=self.detect_chemistry,
+            fastq_paths, chemistry=chemistry, seqspec=seqspec, layout_from=layout_from,
+            allow_unbarcoded=allow_unbarcoded, n_threads=self.n_threads, detect_fn=self.detect_chemistry,
         )
 
         if export_seqspec_path is not None:
@@ -323,11 +336,22 @@ class Vernier:
                 max_reads=max_reads,
                 n_threads=self.n_threads,
                 compute_isoforms=compute_isoforms,
+                out_sam=out_sam,
             )
 
         chem_dict = chem.to_dict()
         chem_dict["protocol_strand"] = p_strand
+        if isinstance(map_stats, dict) and map_stats.get("merged_linked_spec"):
+            chem_dict["anchor_spec"] = LINKED_TAG + str(map_stats["merged_linked_spec"])
         adata.uns["vernier_chemistry"] = chem_dict
+        if isinstance(map_stats, dict) and map_stats.get("linked_decode_rate", 1.0) < 0.70 and str(chem_dict.get("anchor_spec", "")).startswith(LINKED_TAG):
+            import warnings
+            warnings.warn(
+                f"Linked barcode layout decoded only {100.0 * float(map_stats['linked_decode_rate']):.1f}% of reads; "
+                "inspect `adata.uns['vernier_chemistry']` or pass `--seqspec` / `--layout-from` if an unmodeled barcode variant is present.",
+                UserWarning,
+                stacklevel=2,
+            )
         if map_stats.get("umi_qual_uniform"):
             import warnings
             warnings.warn(
@@ -337,13 +361,15 @@ class Vernier:
                 stacklevel=2,
             )
         adata.uns["vernier_mapping_stats"] = map_stats
-        adata.uns["vernier_provenance"] = build_provenance(
+        prov = build_provenance(
             adata,
             vernier_version=__version__,
             index_sha256=self.index_sha256,
             chem_dict=adata.uns.get("vernier_chemistry"),
             input_paths=_flatten_input_paths(fastq_paths),
         )
+        adata.uns["vernier_provenance"] = prov
+        adata.uns["vernier"] = {"provenance_sha256": prov["provenance_sha256"], "version": __version__}
         return adata
 
     def merge_shards(
@@ -365,9 +391,19 @@ class Vernier:
         )
         layout = stats.pop("layout_json", {})
         if isinstance(layout, dict) and layout:
+            if stats.get("merged_linked_spec"):
+                layout["anchor_spec"] = LINKED_TAG + str(stats["merged_linked_spec"])
             adata.uns["vernier_chemistry"] = layout
+            if stats.get("linked_decode_rate", 1.0) < 0.70 and str(layout.get("anchor_spec", "")).startswith(LINKED_TAG):
+                import warnings
+                warnings.warn(
+                    f"Linked barcode layout decoded only {100.0 * float(stats['linked_decode_rate']):.1f}% of reads; "
+                    "inspect `adata.uns['vernier_chemistry']` or pass `--seqspec` / `--layout-from` if an unmodeled barcode variant is present.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         adata.uns["vernier_mapping_stats"] = stats
-        adata.uns["vernier_provenance"] = build_provenance(
+        prov = build_provenance(
             adata,
             vernier_version=__version__,
             index_sha256=self.index_sha256,
@@ -375,6 +411,8 @@ class Vernier:
             input_paths=shard_paths,
             sort_inputs=True,
         )
+        adata.uns["vernier_provenance"] = prov
+        adata.uns["vernier"] = {"provenance_sha256": prov["provenance_sha256"], "version": __version__}
         return adata
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import csv
+import os
 from pathlib import Path
 import tempfile
 from typing import Any, Sequence
@@ -147,14 +148,15 @@ def probe(
     fastqs: str | Path | Sequence[str | Path] | tuple[Sequence[str | Path], Sequence[str | Path]],
     *,
     max_reads: int = 100000,
-    threads: int = 1,
+    threads: int = 0,
     species_index: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Fast, zero-tuning, single-pass streaming FASTQ preflight triage with zero genome index required."""
+    """Read layout and basic checks from the first reads, without an index. `threads=0` uses every core; the answer is the same."""
+    threads = int(threads) if int(threads) > 0 else 0
     if not isinstance(max_reads, int) or isinstance(max_reads, bool) or max_reads <= 0 or max_reads >= (1 << 63):
         raise ValueError("max_reads must be a positive 64-bit signed integer")
     r1_paths, r2_paths = _normalize_probe_inputs(fastqs)
-    stats, streams = probe_fastqs_native(r1_paths, r2_paths, max_reads=int(max_reads))
+    stats, streams = probe_fastqs_native(r1_paths, r2_paths, max_reads=int(max_reads), n_threads=threads)
 
     is_paired = bool(stats.get("is_paired", False))
     reads_inspected = int(stats.get("reads_inspected", 0))
@@ -205,6 +207,9 @@ def probe(
     }
 
     if not stats.get("ok", False):
+        if term_reason == "missing_dependency":
+            base_out["status"] = "missing_dependency"
+            base_out["recommended_action"] = "install_ncbi_vdb"
         return base_out
 
     if reads_inspected == 0 or term_reason == "empty_input":
@@ -216,7 +221,7 @@ def probe(
     spec: ChemistrySpec | None = None
     refused: UnresolvedChemistryError | None = None
     try:
-        spec = infer_chemistry_from_streams(streams, layout=stats.get("layout"), archive=bool(stats.get("is_sra", False)))
+        spec = infer_chemistry_from_streams(streams, layout=stats.get("layout"), archive=bool(stats.get("is_sra", False)), n_threads=threads)
     except UnresolvedChemistryError as exc:
         refused = exc
 
@@ -309,6 +314,6 @@ def probe(
 
     base_out["tso_diagnostics"] = detect_tso_concatemer(bio_seqs)
     if species_index is not None:
-        base_out["species"] = _run_optional_littoral_species(species_index, bio_seqs, threads=threads)
+        base_out["species"] = _run_optional_littoral_species(species_index, bio_seqs, threads=threads or os.cpu_count() or 1)
 
     return base_out

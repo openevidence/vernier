@@ -255,7 +255,8 @@ inline Ids join(const std::vector<const Ids*>& ids, size_t n) {  // one name for
 //      `cols` drops to equal-cluster-weight top < HALF (0.50), the raw dominance came purely from clone-size skew.
 //   3. Require reads belonging to the dominant cluster (cluster 0) to remain genuinely diverse (top < 0.60 on
 //      >= 4 columns) outside `cols` (their random UMIs / other barcode parts) — ruling out TSO concatemers at
-//      every concentration (50%..100%) with zero upper-dominance cliff!
+//      every concentration (50%..100%).
+//   4. Reject if the dominant cluster's reads fall into many cells by another stretch: then it is a linker or an adapter.
 inline bool is_equal_cluster_diverse_pool(
     const Segment& s, const Flags* keep, const std::vector<int>& cols, const std::vector<Column>& C
 ) {
@@ -390,8 +391,46 @@ inline bool is_equal_cluster_diverse_pool(
         if (f0 < 0.60) ++div_out;
         if (f0 >= 0.90 && C[size_t(j)].top < 0.90 && f0 - C[size_t(j)].top >= 0.12) ++co_const;
     }
-    if (co_const >= 4) return false;
-    return div_out >= 4;
+    if (co_const >= 4 || div_out < 4) return false;
+    // Check 3: the dominant sequence is one cell's barcode only if its reads do not fall into many cells elsewhere. Behind a
+    // linker they do: another stretch repeats from molecule to molecule far more often than its bases alone would. A UMI
+    // repeats only among copies of one molecule, which agree in all other free bases but for read errors.
+    std::vector<int> open_cols;
+    for (int j = 0; j < s.L; ++j) if (!in_w[size_t(j)] && !C[size_t(j)].told && C[size_t(j)].none <= 0.5) open_cols.push_back(j);
+    for (size_t p = 0, e; p < open_cols.size(); p = e) {
+        for (e = p + 1; e < open_cols.size() && open_cols[e] == open_cols[e - 1] + 1; ++e) {}
+        const int R = int(e - p), Lk = std::min(R, 16);
+        if (R < 6 || R > 24 || open_cols.size() - size_t(R) < 6) continue;
+        std::unordered_map<uint64_t, std::vector<int64_t>> seen;          // value -> one read of each of its molecules
+        std::vector<std::array<double, 4>> f(size_t(Lk), {0, 0, 0, 0});
+        double molecules = 0;
+        for (int64_t i = 0; i < s.n; ++i) {
+            if (keys[size_t(i)] == UINT64_MAX || !near_center(keys[size_t(i)], ctr0)) continue;
+            uint64_t k = 0; bool ok = true;
+            for (int t = 0; t < Lk && ok; ++t) { const uint8_t b = s.at(i, open_cols[p + size_t(t)]); ok = b < 4; k = (k << 2) | b; }
+            if (!ok) continue;
+            // A read is a copy of a molecule already seen with this value if it agrees with one of them elsewhere.
+            auto& of_value = seen[k];
+            const bool copy = std::any_of(of_value.begin(), of_value.end(), [&](int64_t other) {
+                int differ = 0;
+                for (size_t q = 0; q < open_cols.size() && differ < 4; ++q) if (q < p || q >= e) {
+                    const uint8_t x = s.at(i, open_cols[q]), y = s.at(other, open_cols[q]);
+                    differ += x < 4 && y < 4 && x != y;
+                }
+                return differ < 4;
+            });
+            if (copy) continue;
+            of_value.push_back(i);
+            ++molecules;
+            for (int t = 0; t < Lk; ++t) ++f[size_t(t)][(k >> (2 * (Lk - 1 - t))) & 3ULL];
+        }
+        if (molecules < 2) continue;
+        double pairs = 0, chance = molecules * (molecules - 1);
+        for (const auto& [k, v] : seen) pairs += double(v.size()) * double(v.size() - 1);
+        for (const auto& q : f) chance *= (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) / (molecules * molecules);
+        if (molecules >= 2.0 * double(seen.size()) && pairs >= 4.0 * chance) return false;
+    }
+    return true;
 }
 
 inline std::vector<Column> columns(const Segment& s, const Flags* keep = nullptr) {

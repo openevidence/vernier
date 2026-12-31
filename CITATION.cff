@@ -11,5 +11,5 @@ contact:
   - name: OpenEvidence
 repository-code: "https://github.com/openevidence/vernier"
 license: MIT
-version: "1.0.0"
-date-released: "2026-12-29"
+version: "1.0.2"
+date-released: "2026-12-31"

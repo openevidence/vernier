@@ -96,7 +96,8 @@ def test_fastq_zero_vdb_dependency_and_missing_vdb_error_message(tmp_path: Path)
     )
     assert p_sra.returncode == 2
     out_sra = json.loads(p_sra.stdout)
-    assert out_sra["status"] == "truncated_or_corrupt"
+    assert out_sra["status"] == out_sra["termination_reason"] == "missing_dependency"
+    assert out_sra["recommended_action"] == "install_ncbi_vdb"
     assert "VERNIER_VDB_LIB" in (out_sra.get("error") or "")
     assert "libncbi-vdb" in (out_sra.get("error") or "")
 

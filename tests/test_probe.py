@@ -72,6 +72,7 @@ def test_probe_droplet_fwd_swapped_lowercase_and_determinism(tmp_path: Path):
 
     # 1t == Nt exact determinism
     res_8t = vernier.probe([p1, p2], max_reads=100000, threads=8)
+    assert vernier.probe([p1, p2], max_reads=100000) == res_8t  # by default: every core, the same answer
     assert res == res_8t
 
     # Swapped R1/R2 detection

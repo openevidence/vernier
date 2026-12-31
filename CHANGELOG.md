@@ -2,6 +2,56 @@
 
 All notable changes to VERNIER are documented in this file.
 
+## [1.0.2] - 2026-12-31
+
+This release follows 1.0.0 on PyPI and contains everything listed under 1.0.1, which was not published on its own.
+
+### Mapping
+- **Introns of any annotated length.** Reads are joined over introns up to 3 Mb, or the longest annotated one, with or without a GTF; the limit was 500 kb. Simulated reads over every GENCODE intron longer than 500 kb, with those transcripts removed from the annotation: human 0 of 461 to 356 of 461 placed over the intron, mouse 0 of 318 to 242 of 318. With the annotation: 415 to 447 and 284 to 314. Reads over 3,000 ordinary introns are unchanged.
+- **GC-AG and AT-AC splice sites** are recognised, at a cost that reflects how rare they are.
+- **Every equally good copy of a repeat is kept.** The limits of 16 chains, 24 alignments and 256 copies no longer drop loci. Reads longer than 256 bases are compared to their end.
+- **Poly(A) tails are part of the alignment.** A read is scored as transcript followed by tail, so a processed pseudogene no longer wins because its genomic copy contains the tail. Share of *Rpl19* counts given to the pseudogene *Rpl19-ps11* in five mouse libraries: 6.6 to 19.0% before, 0.3 to 2.5% now.
+
+### Barcodes
+- **Primers and adapters read as barcodes are left out.** They are recognised by what follows them: a cell's UMIs are random, a primer's continue with its own next bases. No primer sequence is stored. A barcode that merely ends such a sequence is kept if it has more molecules than the primer explains.
+- **Barcodes synthesised one base short are joined to their cell.** They appear as three or four barcodes that share all but the last base. The base that was read as part of the barcode is kept with the UMI, so no molecules are merged. In a Drop-seq library, these barcodes also show T at the last UMI base in 98% of molecules, against 19% in the rest of the library, as expected of a missing base.
+- **A linker is told from a dominant cell.** Versions 0.9.12 to 1.0.1 could take a short linker behind the barcode for the UMI (seen in a DNBelab C4 library) and count about half of the molecules. **Remap libraries of this kind.**
+
+### Interfaces
+- `vernier probe` reports `missing_dependency` when an SRA archive cannot be read because `libncbi-vdb` is not installed, instead of calling the archive corrupt.
+- `--export-seqspec` covers Smart-seq3.
+- `-t` is honoured by `probe`, `detect-chemistry` and index building. `probe` uses every core unless told otherwise.
+- BAM and SAM never carry a `CB` tag for a barcode that is not in the matrix.
+- GFF3 V, D, J and C gene segments are attached to their parent gene.
+
+### Documentation
+- The benchmark library SRR16976508 is 10x Multiome data from B cells. Earlier versions called it 10x 5′ PBMC.
+- Run times are now measured on this version, three times each, on all seven libraries.
+
+### What got worse
+- **Slower than 1.0.0:** 777 s instead of 606 s for the seven benchmark libraries on 16 threads (1.28 times as long). Most of this comes from keeping to the number of threads asked for; 1.0.0 started about three times as many. The new alignment steps add about a tenth.
+- **Up to 10% more memory than 1.0.0** on the seven benchmark libraries (2.2 GiB at most).
+- **Drop-seq agrees less with STARsolo.** Per-cell UMI correlation falls from 0.999 to 0.952 and called-cell overlap from 0.211 to 0.201, because STARsolo keeps the pieces of split barcodes as separate cells. Without the 27 cells whose counts rose by more than a fifth, the correlation is 0.999.
+- **Mean overlap of called cells with STARsolo** falls from 0.7041 to 0.7022 over seven libraries.
+
+### Known limits
+- A linker of nine bases or more directly before the UMI is not recognised; usually no UMI is reported.
+- The cell caller rejects some barcodes with many molecules. On one Visium library, 11 spots with 4,800 to 25,500 UMIs that 1.0.0 called are no longer called, and 8 others with more than 4,000 UMIs newly are. All remain in the matrix.
+- Repeat runs give the same barcodes, calls and counts, except for rounding in the last digits of fractional counts (at most 0.0000001 of a molecule).
+
+## [1.0.1] - 2026-12-29
+
+### Workflow & Production Interoperability
+- **README Quick Start, CLI Short Aliases & Public Reproduction Script:** Updated `README.md` Quick Start to verified working `Vernier.from_reference(...)` / `v.map_and_quantify(...)` Python and CLI snippets, added `-g`/`--fasta`, `-a`/`--gtf`, `-x`/`--index`, `-1`/`--r1`, `-2`/`--r2` short aliases, added `tests/test_readme_quickstart.py`, and added self-contained public `benchmarks/reproduce.py` (`--quick` & `--all`).
+- **Cell Ranger / STARsolo-Compliant SAM + Native BGZF `.bam` + Long-Read `--sam` (`vernier_sam.hpp`):** Emit real Phred base qualities in `QUAL`, `@PG` header records, raw `CR:Z`/`UR:Z` and post-error-correction `CB:Z`/`UB:Z` tags, plus `GX:Z`/`GN:Z`/`NH:i`/`xf:i`/`RE:A`/`XS:A`; write native C++20 zlib BGZF `.bam` (verified with RFC-1952 framing, per-block CRC32/ISIZE, and 28-byte BGZF EOF marker) whenever `--sam` / `out_sam` ends with `.bam`; and wired `out_sam` into `map_and_quantify_long_native()`.
+- **128-Shard O(1) Parallel Accumulation & Thread Budget Discipline:** Moved barcode/UMI packing, O(1) vector per-worker equivalence-class interning, and flat shard staging inside parallel worker threads (`N_SHARDS=128`), shared the OpenMP pool across pilot/projection/calibration/mapping `PacketTeam`s, kept full `nt` workers for `.sra` streaming (`p_nt`/`r_nt` bounded by `nt_work`), and bounded `ParallelGzip` workers so peak OS threads drop `2.92x` at 60 cores (`181 -> 62` threads; `47.16 s`, monotonic `8t -> 16t -> 32t -> 60t` with bit-identical `counts_sha256`).
+- **FASTA/Annotation Contig Diagnostics & GFF3 Support (`vernier_core.hpp`):** Added unquoted GFF3 attribute parsing (`gene_id=`/`ID=`/`Parent=`) and explicit non-zero error diagnostics naming example FASTA vs annotation contigs whenever 0 genes overlap (forwarding native `vernier_last_error()` into Python `RuntimeError`).
+- **AnnData Ergonomics & Citation Metadata:** Populated `obs['is_cell']`, added `uns['vernier']['provenance_sha256']`, verified `write_h5ad()` round-trip serialization, and synced CFF 1.2.0 `CITATION.cff` and `README.md` BibTeX.
+
+### Quantification, Shard Compatibility & Linked-Barcode Parity
+- **Scale-Matched UMI-Deduplicated `GenicPriorContext` & Explicit `SHARD_FLAG_HAS_GENIC_LOG2`:** Deduplicated per-shard `(cb_pk, umi_pk, gene)` counts for `GenicPriorContext`, scaled `intergenic_reads` by empirical library PCR duplication factor, added explicit `SHARD_FLAG_HAS_GENIC_LOG2 = 1u << 5` for lossless legacy linear-shard mixing, and achieved LIVE `VER7` Open-7 Mean Jaccard **`0.7041 -> 0.7053` (`+0.12 pp`)**, `cb_celseq2_5cl` `0.5893 -> 0.5949`, `0 / 429,640` 5-seed flips, and all 5 null classes clean.
+- **Linked-Barcode & Parse `.sra` Verification:** Verified empirical `q_dup`, `vernier_pilot.hpp` primary-version `cb_spans` sync, `merged_linked_spec` serialization, thread-local `.sra` decode accounting, and live 680M-read `SRR31111778` Parse `.sra` (`linked_decode_rate = 0.986175`, `96/96` merged partners, `884,735` barcodes).
+
 ## [1.0.0] - 2026-12-29
 
 ### Direct Bounded-Memory Compact Reference Index (`VER7`)

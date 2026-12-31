@@ -355,11 +355,6 @@ def export_seqspec(
     assay_name: str = "vernier-inferred",
 ) -> Path:
     """Export a VERNIER ChemistrySpec to a schema-valid seqspec 0.3/0.4 YAML file (passes `seqspec check`)."""
-    if spec.mode == "smartseq3_umi":
-        raise NotImplementedError(
-            "export_seqspec does not yet support dual-read-class smartseq3_umi chemistries "
-            "(per-read conditional 5' UMI-tag vs internal read splitting cannot be represented as fixed-offset seqspec spans)."
-        )
     if spec.segments.count(",") > 0:
         raise NotImplementedError(
             "This library names its cells in more than one read of the archive's spots, which fixed-offset seqspec spans on one FASTQ cannot say; pass ChemistrySpec directly."
@@ -375,7 +370,11 @@ def export_seqspec(
         f'name: "{assay_name}"',
         'doi: ""',
         'date: "01 January 2026"',
-        f'description: "Auto-inferred by VERNIER ({spec.mode})"',
+        (
+            'description: "Auto-inferred by VERNIER (smartseq3_umi; 5\' UMI-tag read layout shown alongside unanchored internal cDNA fragments)"'
+            if spec.mode == "smartseq3_umi"
+            else f'description: "Auto-inferred by VERNIER ({spec.mode})"'
+        ),
         "modalities:",
         "  - rna",
         'lib_struct: ""',
@@ -387,7 +386,48 @@ def export_seqspec(
     ]
 
     sub_regions: list[tuple[str, str, str, str, str, int, int]] = []
-    if spec.mode in ("long_read_single", "long_read_concatemer", "long_read_no_cb"):
+    if spec.mode == "smartseq3_umi":
+        f0 = fq_names[0] if len(fq_names) > 0 else "R1.fastq.gz"
+        f1 = fq_names[1] if len(fq_names) > 1 else None
+        anc = (spec.anchor_seq.split("|", 1)[0] if spec.anchor_seq else "") or "ATTGCGCAATG"
+        term = spec.anchor_seq.split("|", 1)[1] if (spec.anchor_seq and "|" in spec.anchor_seq) else ""
+        ulen = int(spec.umi_len or ((spec.umi_span[1] - spec.umi_span[0]) if spec.umi_span else 8))
+        sub_regions.append(("ss3_anchor", "custom_primer", "Smart-seq3 UMI Anchor", "fixed", anc, len(anc), len(anc)))
+        if ulen > 0:
+            sub_regions.append(("umi", "umi", "UMI", "random", "X" * ulen, ulen, ulen))
+        if term:
+            sub_regions.append(("ss3_linker", "linker", "Smart-seq3 Overhang", "fixed", term, len(term), len(term)))
+        sub_regions.append(("cdna", "cdna", "cDNA", "random", "X" * 20, 20, 300))
+        tag_is_r2 = (spec.cdna_stream == 1)
+        if f1 is not None:
+            sub_regions.append(("r2_primer", "custom_primer", "Read 2 Primer", "fixed", "A", 1, 1))
+            read_defs = [(0, f0), (1, f1)]
+        else:
+            read_defs = [(0, f0)]
+        min_tag_len = len(anc) + ulen + len(term) + 20
+        for s_i, fname in read_defs:
+            is_tag = (s_i == 1) if (tag_is_r2 and f1 is not None) else (s_i == 0)
+            pid = "ss3_anchor" if is_tag else "r2_primer"
+            st_r = cdna_strand if is_tag else ("pos" if cdna_strand == "neg" else "neg")
+            lines.extend([
+                "  - !Read",
+                f'    read_id: "R{s_i + 1}"',
+                ('    name: "Smart-seq3 5\'-UMI/cDNA Read"' if is_tag else '    name: "Smart-seq3 Mate cDNA Read"'),
+                '    modality: "rna"',
+                f'    primer_id: "{pid}"',
+                f"    min_len: {min_tag_len if is_tag else 20}",
+                "    max_len: 300",
+                f'    strand: "{st_r}"',
+                "    files:",
+                f'      - file_id: "{fname}"',
+                f'        filename: "{fname}"',
+                '        filetype: "fastq"',
+                "        filesize: 0",
+                f'        url: "{fname}"',
+                '        urltype: "local"',
+                f'        md5: "{zero_md5}"',
+            ])
+    elif spec.mode in ("long_read_single", "long_read_concatemer", "long_read_no_cb"):
         r0 = fq_names[0] if fq_names else "reads.fastq.gz"
         anc = spec.anchor_seq.split("|", 1)[0] if spec.cb_len > 0 else ""
         term = spec.anchor_seq.split("|", 1)[1] if (spec.cb_len > 0 and "|" in spec.anchor_seq) else ""

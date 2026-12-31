@@ -1,91 +1,132 @@
 #pragma once
-
 #include <algorithm>
 #include <condition_variable>
-#include <cstddef>
 #include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace vernier {
 
-// A mapping call reuses its workers from the first pilot packet through the
-// last aligned read. Between packets wait for work, not for a spin budget:
-// at those barriers the threads doing decompression must be able to run.
-// One producer, no concurrent run() calls on the same team. The caller
-// participates as worker zero and owns every captured object until return.
+// Worker pool that can either reuse the process OpenMP team (use_omp=true, zero
+// duplicate thread pool beside libgomp) or run on dedicated std::threads
+// (use_omp=false, for the 2-thread reader/mapper pipeline without nesting).
 class PacketTeam {
-    std::mutex lock;
-    std::condition_variable available, finished;
-    std::vector<std::thread> workers;
-    size_t epoch = 0, active = 0;
-    bool stopping = false;
-    std::function<void(int)> packet;
-    std::exception_ptr error;
-
-    void execute(int i) noexcept {
-        try { packet(i); }
-        catch (...) {
-            std::lock_guard guard(lock);
-            if (!error) error = std::current_exception();
-        }
-    }
-    void serve(int i) {
-        size_t seen = 0;
-        std::unique_lock guard(lock);
-        for (;;) {
-            available.wait(guard, [&] { return stopping || seen != epoch; });
-            if (stopping) return;
-            seen = epoch;
-            guard.unlock();
-            execute(i);
-            guard.lock();
-            if (!--active) finished.notify_one();
-        }
-    }
 public:
-    explicit PacketTeam(int n) {
-        try {
-            for (int i = 1; i < n; ++i) workers.emplace_back([this, i] { serve(i); });
-        } catch (...) { close(); throw; }
+    explicit PacketTeam(int n, bool use_omp = false)
+        : n_(std::max(1, n)), use_omp_(use_omp) {
+#ifndef _OPENMP
+        use_omp_ = false;
+#endif
+        if (!use_omp_) {
+            threads_.reserve(size_t(n_ - 1));
+            try {
+                for (int i = 1; i < n_; ++i) threads_.emplace_back([this, i] { loop(i); });
+            } catch (...) {
+                close();
+                throw;
+            }
+        }
     }
     PacketTeam(const PacketTeam&) = delete;
+    PacketTeam& operator=(const PacketTeam&) = delete;
     ~PacketTeam() { close(); }
-    void close() {
-        { std::lock_guard guard(lock); stopping = true; }
-        available.notify_all();
-        for (auto& t : workers) t.join();
-        workers.clear();
-    }
-    size_t size() const { return workers.size() + 1; }
-    template<class F>
-    void run(F task) {
-        if (workers.empty()) { task(0); return; }
-        {
-            std::lock_guard guard(lock);
-            error = nullptr;
-            packet = std::ref(task);
-            active = workers.size();
-            ++epoch;
+
+    size_t size() const { return size_t(n_); }
+
+    template <class Fn>
+    void run(Fn&& fn) {
+        if (n_ == 1) { fn(0); return; }
+#ifdef _OPENMP
+        if (use_omp_) {
+            std::exception_ptr err;
+            std::mutex err_mu;
+            #pragma omp parallel num_threads(n_)
+            {
+                const int actual = std::max(1, omp_get_num_threads());
+                const int tid = omp_get_thread_num();
+                try {
+                    for (int slot = tid; slot < n_; slot += actual) fn(slot);
+                } catch (...) {
+                    std::lock_guard<std::mutex> g(err_mu);
+                    if (!err) err = std::current_exception();
+                }
+            }
+            if (err) std::rethrow_exception(err);
+            return;
         }
-        available.notify_all();
-        execute(0);
-        std::unique_lock guard(lock);
-        finished.wait(guard, [&] { return active == 0; });
-        packet = {};
-        if (error) std::rethrow_exception(error);
+#endif
+        std::function<void(int)> task(std::forward<Fn>(fn));
+        std::exception_ptr err;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_ = &task; err_ = nullptr; active_ = n_ - 1; ++epoch_;
+        }
+        cv_.notify_all();
+        try { task(0); } catch (...) { err = std::current_exception(); }
+        std::unique_lock<std::mutex> lk(mu_);
+        done_.wait(lk, [this] { return active_ == 0; });
+        task_ = nullptr;
+        if (!err) err = err_;
+        if (err) std::rethrow_exception(err);
     }
-    // Contiguous static partitions, giving the first groups the extra items.
-    template<class F>
-    void ranges(size_t n, F task) {
-        const size_t q = n / size(), r = n % size();
-        run([&](size_t i) {
-            const size_t start = i * q + std::min(i, r);
-            task(i, start, start + q + (i < r));
+
+    template <class Fn>
+    void ranges(size_t count, Fn&& fn) {
+        run([&](int tid) {
+            const size_t first = (count * size_t(tid)) / size_t(n_);
+            const size_t last = (count * size_t(tid + 1)) / size_t(n_);
+            if (first < last) fn(size_t(tid), first, last);
         });
     }
+
+    void close() {
+        if (!threads_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true; ++epoch_;
+            }
+            cv_.notify_all();
+            for (auto& t : threads_) if (t.joinable()) t.join();
+            threads_.clear();
+        }
+        n_ = 1;
+    }
+
+private:
+    void loop(int tid) {
+        uint64_t seen = 0;
+        for (;;) {
+            std::function<void(int)>* task = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return epoch_ != seen; });
+                seen = epoch_;
+                if (stop_) return;
+                task = task_;
+            }
+            std::exception_ptr err;
+            try { (*task)(tid); } catch (...) { err = std::current_exception(); }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (err && !err_) err_ = err;
+            if (--active_ == 0) done_.notify_one();
+        }
+    }
+
+    int n_ = 1;
+    bool use_omp_ = false;
+    std::vector<std::thread> threads_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_;
+    std::function<void(int)>* task_ = nullptr;
+    std::exception_ptr err_;
+    uint64_t epoch_ = 0;
+    int active_ = 0;
+    bool stop_ = false;
 };
 
 } // namespace vernier
