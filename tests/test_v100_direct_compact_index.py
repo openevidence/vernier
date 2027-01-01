@@ -200,21 +200,21 @@ def test_v100_builder_merge_shards_and_unwritable_tmpdir_no_sigabrt(tmp_path: Pa
     ad_m = v_builder.merge_shards([str(shard)])
     assert ad_m.n_obs > 0 and float(ad_m.X.sum()) > 0.0
 
-    # Unwritable VERNIER_TMPDIR during dense() inside index_signature() MUST raise RuntimeError cleanly (rc == 0 in catch block, never SIGABRT!)
+    # Zero-scratch V4 compact index: unwritable VERNIER_TMPDIR / TMPDIR succeeds cleanly across build, load, signature, GPU tables, and kmer lookup!
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     code = (
         "import os, sys\n"
+        "os.environ['VERNIER_TMPDIR'] = '/nonexistent_dir_xyz_vernier_tmpdir_guard'\n"
+        "os.environ['TMPDIR'] = '/nonexistent_dir_xyz_vernier_tmpdir_guard'\n"
         f"sys.path.insert(0, {src_dir!r})\n"
         "from vernier import Vernier\n"
         f"v = Vernier.from_reference({str(fa)!r}, {str(gtf)!r}, n_threads=2)\n"
-        "os.environ['VERNIER_TMPDIR'] = '/nonexistent_dir_xyz_vernier_tmpdir_guard'\n"
+        f"vl = Vernier.load_index({str(vidx)!r}, n_threads=2)\n"
         "import numpy as np\n"
-        "for fn in (v.index.index_signature, v.index.get_zero_copy_tables, lambda: v.index.cpu_lookup_kmers(np.array([0, 1], dtype=np.uint64))):\n"
-        "    try:\n"
-        "        fn()\n"
-        "        raise SystemExit(2)\n"
-        "    except RuntimeError:\n"
-        "        pass\n"
+        "assert v.index.index_signature() == vl.index.index_signature()\n"
+        "tbl = vl.index.get_zero_copy_tables()\n"
+        "po, cnt = vl.index.cpu_lookup_kmers(np.array([0, 1], dtype=np.uint64))\n"
+        "assert len(po) == 2 and len(cnt) == 2 and tbl['k'] == 16\n"
     )
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert p.returncode == 0, f"Expected clean RuntimeError catch (rc=0), got rc={p.returncode}:\n{p.stderr}"

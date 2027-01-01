@@ -187,6 +187,17 @@ def get_lib() -> ctypes.CDLL:
         ctypes.c_int, ctypes.c_int,
     ]
     lib.vernier_merge_shards.restype = ctypes.c_char_p
+    lib.vernier_sidecar_begin.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_double]
+    lib.vernier_sidecar_begin.restype = None
+    lib.vernier_sidecar_info.argtypes = [ctypes.c_void_p]
+    lib.vernier_sidecar_info.restype = ctypes.c_char_p
+    lib.vernier_sidecar_array.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.vernier_sidecar_array.restype = ctypes.c_int
+    lib.vernier_sidecar_end.argtypes = [ctypes.c_void_p]
+    lib.vernier_sidecar_end.restype = None
     _LIB = lib
     return lib
 
@@ -424,6 +435,10 @@ class NativeIndex:
             adata.uns["vernier_tx_ids"] = [t[0] if isinstance(t, tuple) else t for t in txs_meta]
         adata.uns["vernier_umi_m_eff"] = float(umi_m_eff)
         return adata
+
+    def want_sidecar(self, wanted: bool, min_umis: float = 0.0) -> None:
+        """Whether the next call that maps or merges also collects a sidecar (see `_sidecar._native_tables`)."""
+        self._lib.vernier_sidecar_begin(self._h, int(bool(wanted)), float(min_umis))
 
     def map_and_quantify_paired_native(
         self,

@@ -218,9 +218,9 @@ struct Output {
         }
         append(&c,sizeof(c));append(src,c.stored);
     }
-    template<class Index> void encode(const Index& idx,const std::string& header) {
+    template<class Index> void encode(const Index& idx,const std::string& header,int threads) {
         Plan plan;plan.build(idx,header);
-        ReachablePairs iso;iso.build(idx,plan.ranks);
+        ReachablePairs iso;iso.build(idx,plan.ranks,threads);
         plan.meta.reachable_keys=iso.keys.size();plan.meta.reachable_vals=iso.positions.size();
         publish(idx,header,plan,iso);
     }

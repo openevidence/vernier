@@ -859,8 +859,8 @@ private:
         size_t from = 0;
         auto crc_of = [&](size_t to) {
             uLong c = crc32(0L, Z_NULL, 0);
-            const uint8_t* p = s.text.p + GZ_WIN + from;
             size_t left = to - from;
+            const uint8_t* p = left ? s.text.p + GZ_WIN + from : nullptr;      // a slot without text has no buffer
             while (left) { const uInt z = static_cast<uInt>(std::min<size_t>(left, size_t(1) << 30)); c = crc32(c, p, z); p += z; left -= z; }
             from = to;
             s.crc.push_back(static_cast<uint32_t>(c));

@@ -60,7 +60,7 @@ constexpr Usual STRAY{1, 0, 0.35}, EMPTY{77, 0.95, 0.8}, CELL{8000, 0.75, 0.53};
 constexpr Usual DEBRIS{1, 0, 1.1};                                                                       // of what else is smaller than an empty droplet, where there is any
 constexpr Usual EMPTIES{53000, 0.9, 0.4}, LARGE{8600, 1, 0.46};                                         // how many empty droplets there are, and barcodes of three times their size or more
 inline const double RARE = std::log(100.0), NO_SOUP = std::log(200.0), HIDDEN = std::log(20.0);          // one library in a hundred has no cells, one in so many shows no soup; in one of twenty, either makes no hump
-inline const double ANY = std::log(8.0), ONE = std::log(5.0);                                            // for a number that may be any; for a library of one composition to be cells
+inline const double ANY = std::log(8.0);                                                                 // for a number that may be any
 constexpr double EVEN = 1000, SLOPE = 5, FEW = 0.05, LENT = 30, UNSEEN = 0.25;                           // cell or debris: see the last part of call_cells
 
 // Sums that do not depend on order are sums of whole numbers: multiples of 2^-B
@@ -566,6 +566,53 @@ inline Parts divide(const Rows& X, const Profile& one, const World& W, double su
 }
 
 struct Type { Rows X; World W; Profile p; };
+inline Type type_of(Rows X, double soup, const Vec& q, const Vec& base, double all, double unseen, double alpha);
+
+// Cross-validated log-predictive Bayes factor comparing a two-part Dirichlet-multinomial population learned on each hash half
+// against one homogeneous Dirichlet-multinomial profile of the same dispersion; <= 0 in expectation when all rows share one profile
+inline double cv_structure(const Rows& G, int F, const Vec& base, double all_base) {
+    std::vector<int64_t> half[2];
+    for (int64_t i = 0; i < G.size(); ++i) half[G.key[i] & 1].push_back(i);
+    if (half[0].size() < 4 || half[1].size() < 4) return 0;
+    const Vec none(F, 0.0);
+    World W;
+    W.all = all_base; W.q.assign(size_t(G.F()), 0.0);
+    for (int f : G.feature) W.base.push_back(base[f]);
+    int64_t total_gain = 0;
+    for (int h : {0, 1}) {
+        Type TA = type_of(part(G, half[h]), 0, none, base, all_base, 0, 1000);
+        Parts DA = divide(TA.X, TA.p, TA.W, NEVER, NEVER);
+        if (DA.side.empty()) continue;
+        std::vector<int8_t> mark(size_t(G.size()), -1);
+        int64_t n1 = 0;
+        for (size_t q = 0; q < half[h].size(); ++q) {
+            mark[size_t(half[h][q])] = int8_t(DA.side[q]);
+            n1 += DA.side[q];
+        }
+        const double pi1 = std::clamp(double(n1) / double(half[h].size()), 1e-4, 1.0 - 1e-4), pi0 = 1.0 - pi1;
+        Profile oneA, PA[2];
+        oneA.learn(pooled(G, G.size(), G.F(), [&](int64_t i) { return mark[size_t(i)] >= 0; }), 0, 0, W.q);
+        oneA.alpha = TA.p.alpha; oneA.unseen = TA.p.unseen;
+        for (int sd : {0, 1}) {
+            PA[sd].learn(pooled(G, G.size(), G.F(), [&](int64_t i) { return mark[size_t(i)] == sd; }), 0, 0, W.q);
+            PA[sd].alpha = oneA.alpha;
+            PA[sd].unseen = DA.of[sd].unseen;
+        }
+        const int64_t nB = int64_t(half[1 - h].size());
+        int64_t h_gain = 0;
+        #pragma omp parallel for num_threads(int(thread_count())) schedule(dynamic, 64) reduction(+ : h_gain)
+        for (int64_t bi = 0; bi < nB; ++bi) {
+            const int64_t ib = half[1 - h][size_t(bi)];
+            const double l_one = weigh<false>(G, ib, oneA, W, false)[0];
+            const double l0 = weigh<false>(G, ib, PA[0], W, false)[0] + std::log(pi0);
+            const double l1 = weigh<false>(G, ib, PA[1], W, false)[0] + std::log(pi1);
+            const double m = std::max(l0, l1);
+            h_gain += fix<COUNT>((m + std::log(std::exp(l0 - m) + std::exp(l1 - m))) - l_one);
+        }
+        total_gain += h_gain;
+    }
+    return unfix<COUNT>(total_gain);
+}
 inline Type type_of(Rows X, double soup, const Vec& q, const Vec& base, double all, double unseen = 0, double alpha = 1000) {       // unseen, alpha: where to start from
     Type t;
     t.X = std::move(X);
@@ -900,8 +947,9 @@ inline Calls call_cells(const Counts& X0, const std::vector<std::string>* names,
         for (int64_t i = 0; i < n; ++i) if (N[i] >= need) by[size_t(2 * std::log2(N[i]))].push_back({key(i), i});
         std::vector<int64_t> some;
         Vec stands(n, 0.0);                                   // for how many barcodes one of those taken stands
-        for (auto& b : by) {
-            const size_t take = std::min<size_t>(b.size(), 200);
+        for (size_t bi = 0; bi < by.size(); ++bi) {
+            auto& b = by[bi];
+            const size_t take = std::min<size_t>(b.size(), std::clamp<size_t>(size_t(4e5 / std::exp2(0.5 * double(bi))), 200, 8000));
             std::partial_sort(b.begin(), b.begin() + take, b.end());
             for (size_t a = 0; a < take; ++a) { some.push_back(b[a].second); stands[b[a].second] = double(b.size()) / double(take); }
         }
@@ -909,7 +957,7 @@ inline Calls call_cells(const Counts& X0, const std::vector<std::string>* names,
         if (!some.empty()) {
             const Vec none(F, 0.0);
             const Type whole = type_of(gather(some), 0, none, base, all_base);
-            std::vector<Type> T = types(whole, none, base, need, need);
+            std::vector<Type> T = types(whole, none, base, RARE, need);
             std::erase_if(T, [](const Type& t) { return t.X.size() < 5; });
             auto beyond = [](const Type& t, int64_t i, const Type& all) {       // the evidence of barcode i of type t for that type and against all the barcodes it is one of
                 return weigh<false>(t.X, i, t.p, t.W, true)[0] - weigh<false>(all.X, std::lower_bound(all.X.row.begin(), all.X.row.end(), t.X.row[i]) - all.X.row.begin(), all.p, all.W, true)[0];
@@ -917,7 +965,7 @@ inline Calls call_cells(const Counts& X0, const std::vector<std::string>* names,
             Vec usual;
             for (const Type& t : T) {
                 std::vector<std::pair<double, double>> v;     // a barcode counts if its RNA is its type's: droplets of soup too small to tell go with any type
-                for (int64_t i = 0; i < t.X.size(); ++i) v.push_back({t.X.N[i], t.X.N[i] * stands[t.X.row[i]] * odds(beyond(t, i, whole) - need)});
+                for (int64_t i = 0; i < t.X.size(); ++i) v.push_back({t.X.N[i], t.X.N[i] * stands[t.X.row[i]] * odds(beyond(t, i, whole) - RARE)});
                 usual.push_back(reached(v));
             }
             // How a hump of these barcodes lies among the types (but one, if it is that type's), and how far its molecules s are from any mixture of those above it
@@ -1040,15 +1088,12 @@ inline Calls call_cells(const Counts& X0, const std::vector<std::string>* names,
     }
 
     // A type is told from the soup by the evidence of its usual barcode; a type of small ones, so far as all of them together leave no doubt, by what one of EVEN molecules would show. Where no soup is
-    // seen, a type like the smallest barcodes, or like the whole library, may be all there is: soup or cells, by the size of the usual barcode. Their number tells nothing, as such a matrix may have been
-    // filtered
+    // seen, a type like the smallest barcodes, or like the whole library, may be all there is: cells if they differ from one another beyond one composition, which is learned from half of them and tried on the
+    // other. Neither their size nor their number tells, as such a matrix may have been filtered
     auto usual = [&](int k, auto value) { std::vector<std::pair<double, double>> v; for (size_t a = start[k]; a < start[k + 1]; ++a) v.push_back({value(L[a]), L[a].N}); return reached(v); };
     double alone = 0;
-    if (soup == 0) {
-        std::vector<std::pair<double, double>> v;
-        for (double x : N) if (x > 0) v.push_back({x, 1});
-        const double m = std::min(reached(v), CELL.median);   // past it, a cell is no less likely
-        alone = odds(CELL(m) - EMPTY(m) - ONE);
+    if (soup == 0 && large.size() >= 8) {
+        alone = odds(cv_structure(gather(large), F, base, all_base) - need);
     }
     Vec told(K);
     for (int k = 0; k < K; ++k) {

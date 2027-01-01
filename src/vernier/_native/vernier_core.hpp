@@ -1,4 +1,8 @@
 #pragma once
+#include <cstdint>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <memory>
 #include "vernier_position.hpp"
 #include <algorithm>
@@ -637,8 +641,8 @@ struct PackedGenome {
     double bg_freq[4] = {0.25, 0.25, 0.25, 0.25};
 
     // 2-Pass Streaming FASTA Loader: NEVER holds 3.1 GB ASCII in memory (~0.78 GB peak RAM!)
-    void load_fasta(const std::string& path) {
-        chroms.clear(); chrom_id.clear(); n_runs.clear(); bits.clear();
+    void load_fasta(const std::string& path, int paged_fd = -1, void** paged_map_out = nullptr, size_t* paged_bytes_out = nullptr) {
+        chroms.clear(); chrom_id.clear(); n_runs.clear(); bits.clear(); total_len = 0;
         std::vector<char> buf(1 << 20);
 
         // Pass 1: Discover contig names & lengths
@@ -686,9 +690,13 @@ struct PackedGenome {
             tot += chroms[i].length + 64ULL;
         }
         total_len = tot;
-        bits.owned.assign((total_len + 31ULL) / 32ULL + 2ULL, 0ULL);
+        const size_t total_words = (total_len + 31ULL) / 32ULL + 2ULL;
+        const size_t total_bytes = total_words * sizeof(uint64_t);
+        bool use_paged = (paged_fd >= 0 && paged_map_out != nullptr && paged_bytes_out != nullptr &&
+                          total_len > (1ULL << 28) && ftruncate(paged_fd, static_cast<off_t>(total_bytes)) == 0);
+        if (!use_paged) bits.owned.assign(total_words, 0ULL);
 
-        // Pass 2: Stream 2-bit bases & N-runs directly into packed bits!
+        // Pass 2: Stream 2-bit bases & N-runs directly into packed bits (16 MiB chunked pwrite if paged_fd >= 0)!
         {
             gzFile gz = gzopen(path.c_str(), "rb");
             if (!gz) throw std::runtime_error("Cannot open FASTA pass 2: " + path);
@@ -698,8 +706,46 @@ struct PackedGenome {
             uint64_t g = 0, n_start = 0;
             uint64_t base_cnt[4] = {0, 0, 0, 0};
             bool in_n = false;
+            constexpr size_t CHUNK_WORDS = 1ULL << 21; // 16 MiB
+            std::vector<uint64_t> wchunk(use_paged ? CHUNK_WORDS : 0ULL, 0ULL);
+            size_t chunk_w0 = 0, chunk_hi = 0;
+            auto flush_wchunk = [&]() {
+                if (!use_paged || chunk_hi == 0) return;
+                const uint8_t* src = reinterpret_cast<const uint8_t*>(wchunk.data());
+                size_t rem = chunk_hi * sizeof(uint64_t);
+                off_t at = static_cast<off_t>(chunk_w0 * sizeof(uint64_t));
+                while (rem > 0) {
+                    ssize_t wr = ::pwrite(paged_fd, src, rem, at);
+                    if (wr < 0 && errno == EINTR) continue;
+                    if (wr <= 0) {
+                        bits.owned.assign(total_words, 0ULL);
+                        size_t prev_b = chunk_w0 * sizeof(uint64_t);
+                        size_t rd_done = 0;
+                        while (rd_done < prev_b) {
+                            ssize_t got = ::pread(paged_fd, reinterpret_cast<uint8_t*>(bits.owned.data()) + rd_done, prev_b - rd_done, static_cast<off_t>(rd_done));
+                            if (got < 0 && errno == EINTR) continue;
+                            if (got <= 0) throw std::runtime_error("Failed recovering paged FASTA buffer");
+                            rd_done += size_t(got);
+                        }
+                        std::memcpy(bits.owned.data() + chunk_w0, wchunk.data(), chunk_hi * sizeof(uint64_t));
+                        std::vector<uint64_t>().swap(wchunk);
+                        use_paged = false;
+                        return;
+                    }
+                    src += size_t(wr);
+                    at += wr;
+                    rem -= size_t(wr);
+                }
+#if defined(__linux__)
+                posix_fadvise(paged_fd, static_cast<off_t>(chunk_w0 * sizeof(uint64_t)), static_cast<off_t>(chunk_hi * sizeof(uint64_t)), POSIX_FADV_DONTNEED);
+#endif
+                std::fill(wchunk.begin(), wchunk.begin() + chunk_hi, 0ULL);
+                chunk_w0 += chunk_hi;
+                chunk_hi = 0;
+            };
             auto end_contig = [&]() {
                 if (ci < 0) return;
+                flush_wchunk();
                 uint64_t c_end = chroms[ci].offset + chroms[ci].length;
                 if (in_n) { n_runs.push_back({n_start, c_end}); in_n = false; }
                 n_runs.push_back({c_end, c_end + 64ULL});
@@ -712,13 +758,32 @@ struct PackedGenome {
                     size_t sp = line.find_first_of(" \t", 1);
                     std::string nm = line.substr(1, sp == std::string::npos ? sp : sp - 1);
                     auto it = chrom_id.find(nm);
-                    if (it != chrom_id.end()) { ci = it->second; g = chroms[ci].offset; }
-                    else ci = -1;
+                    if (it != chrom_id.end()) {
+                        ci = it->second;
+                        g = chroms[ci].offset;
+                        chunk_w0 = size_t(g >> 5);
+                        chunk_hi = 0;
+                    } else ci = -1;
                 } else if (ci >= 0) {
                     for (char ch : line) {
                         uint8_t b = base2bit(ch);
                         if (b < 4) {
-                            bits.owned[g >> 5] |= (uint64_t(b) << ((g & 31ULL) << 1));
+                            const size_t wi = size_t(g >> 5);
+                            if (use_paged) {
+                                if (wi - chunk_w0 >= CHUNK_WORDS) {
+                                    chunk_hi = CHUNK_WORDS;
+                                    flush_wchunk();
+                                }
+                                if (use_paged) {
+                                    const size_t loc = wi - chunk_w0;
+                                    if (loc + 1 > chunk_hi) chunk_hi = loc + 1;
+                                    wchunk[loc] |= (uint64_t(b) << ((g & 31ULL) << 1));
+                                } else {
+                                    bits.owned[wi] |= (uint64_t(b) << ((g & 31ULL) << 1));
+                                }
+                            } else {
+                                bits.owned[wi] |= (uint64_t(b) << ((g & 31ULL) << 1));
+                            }
                             base_cnt[b]++;
                             if (in_n) { n_runs.push_back({n_start, g}); in_n = false; }
                         } else if (!in_n) { n_start = g; in_n = true; }
@@ -758,7 +823,16 @@ struct PackedGenome {
             n_runs.swap(merged);
         }
         if (n_runs.size() > 50000000ULL) throw std::runtime_error("FASTA N-run count exceeds 50M limit");
-        bits.bind_owned();
+        if (use_paged) {
+            void* mp = ::mmap(nullptr, total_bytes, PROT_READ, MAP_PRIVATE, paged_fd, 0);
+            if (mp == MAP_FAILED) throw std::runtime_error("Cannot mmap paged FASTA buffer");
+            madvise(mp, total_bytes, MADV_DONTNEED);
+            *paged_map_out = mp;
+            *paged_bytes_out = total_bytes;
+            bits.bind_ext(static_cast<const uint64_t*>(mp), total_words);
+        } else {
+            bits.bind_owned();
+        }
         build_fast_tables();
     }
 
@@ -1083,7 +1157,11 @@ struct GTFModel {
         for (int i = 0; i < 9; ++i) max_donor_bits += std::max({donor_pwm[i][0], donor_pwm[i][1], donor_pwm[i][2], donor_pwm[i][3]});
         for (int i = 0; i < 23; ++i) max_acc_bits += std::max({acc_pwm[i][0], acc_pwm[i][1], acc_pwm[i][2], acc_pwm[i][3]});
         double sum_jb = 0.0, sum_pwm = 0.0; size_t n_jb = 0;
-        for (const auto& e : edges) {
+        const bool ext_dna_m = genome.bits.owned.empty() && genome.bits.data() != nullptr;
+        for (size_t e_idx = 0; e_idx < edges.size(); ++e_idx) {
+            if (ext_dna_m && (e_idx & 32767ULL) == 32767ULL)
+                madvise(const_cast<uint64_t*>(genome.bits.data()), genome.bits.size() * sizeof(uint64_t), MADV_DONTNEED);
+            const auto& e = edges[e_idx];
             if (e.acceptor <= e.donor + 20 || e.donor < 25 || e.acceptor + 25 >= genome.total_len) continue;
             int lb = std::min(25, std::max(0, static_cast<int>(std::floor(std::log2(double(e.acceptor - e.donor))))));
             double sp = 0.0, sm = 0.0;
@@ -1103,6 +1181,25 @@ struct GTFModel {
         }
         mean_annot_junc_bits = (n_jb > 0) ? (sum_jb / double(n_jb)) : 12.0;
         mean_annot_pwm_bits = (n_jb > 0) ? (sum_pwm / double(n_jb)) : 18.0;
+        double mx_pb = -1e9;
+        for (int lb = 4; lb < 26; ++lb) {
+            double v = intron_logp[lb] - double(lb);
+            if (v > mx_pb) mx_pb = v;
+        }
+        max_intron_per_base_logp = (mx_pb > -1e8) ? mx_pb : -10.0;
+    }
+
+    // Restore PWM/intron bounds directly from cached V4 header scalars without faulting genome.bits pages!
+    void restore_pwm_bounds_cached(double jb, double pb) {
+        double mp = 0.0;
+        for (int i = 0; i < 9; ++i) mp += std::max({donor_pwm[i][0], donor_pwm[i][1], donor_pwm[i][2], donor_pwm[i][3]});
+        for (int i = 0; i < 23; ++i) mp += std::max({acc_pwm[i][0], acc_pwm[i][1], acc_pwm[i][2], acc_pwm[i][3]});
+        max_pwm_bits = mp + 1e-6;
+        max_donor_bits = 1e-6; max_acc_bits = 1e-6;
+        for (int i = 0; i < 9; ++i) max_donor_bits += std::max({donor_pwm[i][0], donor_pwm[i][1], donor_pwm[i][2], donor_pwm[i][3]});
+        for (int i = 0; i < 23; ++i) max_acc_bits += std::max({acc_pwm[i][0], acc_pwm[i][1], acc_pwm[i][2], acc_pwm[i][3]});
+        mean_annot_junc_bits = jb;
+        mean_annot_pwm_bits = pb;
         double mx_pb = -1e9;
         for (int lb = 4; lb < 26; ++lb) {
             double v = intron_logp[lb] - double(lb);
@@ -1231,7 +1328,7 @@ struct GTFModel {
                 itg->second.merged_exons.push_back({s, e});
             }
         };
-        std::unordered_map<std::string, std::string> gff_parent, gff_name;
+        std::unordered_map<std::string, std::string> gff_parent, gff_name, gff_gene;       // by ID: of its parent, its name, and the gene_id of a gene
         auto split_commas = [](const std::string& s) {
             std::vector<std::string> out;
             size_t p = 0;
@@ -1248,7 +1345,7 @@ struct GTFModel {
         };
         struct DeferredGff {
             bool is_ex, is_cds;
-            std::string par_csv, raw_id, gname_hint;
+            std::string par_csv, raw_id, gname_hint, own_name;
             uint32_t cid; int8_t strand;
             uint64_t s1, e1, wrap_e;
         };
@@ -1274,8 +1371,12 @@ struct GTFModel {
             auto extract_attr = [&](const char* key, bool first_only = true) -> std::string {
                 size_t klen = std::strlen(key), pos = 0;
                 while ((pos = attrs.find(key, pos)) != std::string::npos) {
-                    bool lo = (pos == 0 || attrs[pos - 1] == ' ' || attrs[pos - 1] == ';' || attrs[pos - 1] == '\t');
+                    // A key begins the line or follows the end of another value; a word inside a value, quoted or not, is no key.
+                    size_t before = pos;
+                    while (before > 0 && (attrs[before - 1] == ' ' || attrs[before - 1] == '\t')) --before;
+                    bool lo = before == 0 || attrs[before - 1] == ';' || (before < pos && attrs[before - 1] == '"');
                     bool ro = (pos + klen < attrs.size() && (attrs[pos + klen] == ' ' || attrs[pos + klen] == '='));
+                    if (lo && ro && attrs[pos + klen] == ' ') lo = std::count(attrs.begin(), attrs.begin() + static_cast<std::ptrdiff_t>(pos), '"') % 2 == 0;
                     if (lo && ro) {
                         size_t vp = pos + klen;
                         while (vp < attrs.size() && (attrs[vp] == ' ' || attrs[vp] == '=')) ++vp;
@@ -1310,6 +1411,10 @@ struct GTFModel {
                     if (fnm.empty()) fnm = extract_attr("gene_name");
                     if (fnm.empty()) fnm = extract_attr("gene");
                     if (!fnm.empty()) gff_name[fid] = fnm;
+                    if (is_root_gn) {
+                        const std::string own = extract_attr("gene_id");
+                        gff_gene[fid] = own.empty() ? fid : own;
+                    }
                 }
                 if (!is_root_gn) return;
             }
@@ -1337,8 +1442,7 @@ struct GTFModel {
                     uint64_t we_d = (raw_e > clen && raw_e - clen < raw_s) ? (off + (raw_e - clen)) : 0ULL;
                     std::string gh = gname;
                     if (gh.empty()) gh = extract_attr("gene");
-                    if (gh.empty()) gh = extract_attr("Name");
-                    deferred_gff.push_back({is_ex, is_cds, par_csv, !gid.empty() ? gid : extract_attr("ID"), gh, cid, strand, s1_d, e1_d, we_d});
+                    deferred_gff.push_back({is_ex, is_cds, par_csv, !gid.empty() ? gid : extract_attr("ID"), gh, extract_attr("Name"), cid, strand, s1_d, e1_d, we_d});
                     return;
                 } else if (gid.empty()) {
                     gid = extract_attr("ID");
@@ -1403,6 +1507,8 @@ struct GTFModel {
                 auto itn = gff_name.find(gid);
                 if (itn != gff_name.end() && !itn->second.empty()) gname = itn->second;
                 else gname = dg.gname_hint;
+                if (const auto own = gff_gene.find(gid); own != gff_gene.end()) gid = own->second;
+                else if (gname.empty()) gname = dg.own_name;                 // of an exon, which stands for its gene only where the gene has no line
                 if (gname.empty()) gname = gid;
                 if (dg.is_ex) {
                     add_rec(tx_exons, tx_meta, gene_map, gid, tid, gname, dg.cid, dg.strand, dg.s1, dg.e1);
@@ -1494,6 +1600,18 @@ struct GTFModel {
                 }
             }
         }
+        // Release temporary GTF parse hash maps BEFORE reading splice-site bases from genome.bits!
+        {
+            decltype(tx_exons)().swap(tx_exons);
+            decltype(tx_meta)().swap(tx_meta);
+            decltype(gene_map)().swap(gene_map);
+            decltype(cds_fb)().swap(cds_fb);
+            decltype(gene_fb)().swap(gene_fb);
+            decltype(gid_to_idx)().swap(gid_to_idx);
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
+        }
         std::sort(transcripts.begin(), transcripts.end(), [](const TxRecord& a, const TxRecord& b) { return a.tx_id < b.tx_id; });
         std::sort(unique_exons.begin(), unique_exons.end());
         unique_exons.erase(std::unique(unique_exons.begin(), unique_exons.end()), unique_exons.end());
@@ -1513,7 +1631,9 @@ struct GTFModel {
         double bin_cnt[26];
         for (int i = 0; i < 26; ++i) bin_cnt[i] = 0.5;
 
-        for (const auto& e : edges) {
+        const bool ext_dna = genome.bits.owned.empty() && genome.bits.data() != nullptr;
+        for (size_t e_idx = 0; e_idx < edges.size(); ++e_idx) {
+            const auto& e = edges[e_idx];
             uint64_t ilen = e.acceptor - e.donor;
             intron_lens.push_back(ilen);
             int lb = std::min(25, std::max(0, static_cast<int>(std::floor(std::log2(double(ilen))))));
@@ -1527,7 +1647,11 @@ struct GTFModel {
                     for (int i = 0; i < 23; ++i) a_cnt[i][3 - genome.get_base_fast(e.donor + 19 - i)] += 1.0;
                 }
             }
+            if (ext_dna && ((e_idx + 1ULL) & 32767ULL) == 0ULL) {
+                madvise(const_cast<uint64_t*>(genome.bits.data()), genome.bits.size() * sizeof(uint64_t), MADV_DONTNEED);
+            }
         }
+        if (ext_dna) madvise(const_cast<uint64_t*>(genome.bits.data()), genome.bits.size() * sizeof(uint64_t), MADV_DONTNEED);
         if (edges.size() > 50000000ULL) throw std::runtime_error("GTF splice edge count exceeds 50M limit");
         if (genes.size() > 5000000ULL) throw std::runtime_error("GTF gene count exceeds 5M limit");
         if (transcripts.size() > 10000000ULL) throw std::runtime_error("GTF transcript count exceeds 10M limit");
@@ -2046,10 +2170,50 @@ static inline double dinuc_entropy(const std::string& seq) {
 }
 
 static inline std::string eulerian_dinuc_shuffle(const std::string& seq, uint64_t seed) {
-    if (seq.size() <= 3) return seq;
+    const size_t L = seq.size();
+    if (L <= 3) return seq;
     std::mt19937_64 rng(seed);
+    if (L <= 512) {
+        uint8_t bseq[512];
+        uint8_t adj[4][512], ord[4][512];
+        size_t adj_len[4] = {0, 0, 0, 0};
+        for (size_t i = 0; i < L; ++i) { uint8_t b = base2bit(seq[i]); bseq[i] = (b < 4) ? b : 0; }
+        for (size_t i = 0; i + 1 < L; ++i) adj[bseq[i]][adj_len[bseq[i]]++] = bseq[i + 1];
+        const uint8_t last = bseq[L - 1];
+        for (int attempt = 0; attempt < 24; ++attempt) {
+            int last_edge[4] = {-1, -1, -1, -1};
+            for (int v = 0; v < 4; ++v) if (v != last && adj_len[v] > 0) last_edge[v] = adj[v][rng() % adj_len[v]];
+            bool ok = true;
+            for (int v = 0; v < 4; ++v) {
+                if (v == last || adj_len[v] == 0) continue;
+                int cur = v, steps = 0;
+                while (cur != last) { if (last_edge[cur] < 0 || ++steps > 5) { ok = false; break; } cur = last_edge[cur]; }
+                if (!ok) break;
+            }
+            if (ok) {
+                for (int v = 0; v < 4; ++v) {
+                    const size_t n = adj_len[v];
+                    if (!n) continue;
+                    std::memcpy(ord[v], adj[v], n);
+                    if (last_edge[v] >= 0) {
+                        uint8_t* it = std::find(ord[v], ord[v] + n, static_cast<uint8_t>(last_edge[v]));
+                        if (it != ord[v] + n) std::swap(*it, ord[v][n - 1]);
+                        std::shuffle(ord[v], ord[v] + n - 1, rng);
+                    } else std::shuffle(ord[v], ord[v] + n, rng);
+                }
+                size_t idx[4] = {0, 0, 0, 0};
+                std::string out(L, 'A');
+                uint8_t cur = bseq[0]; out[0] = bit2base(cur);
+                for (size_t i = 1; i < L; ++i) { uint8_t nxt = ord[cur][idx[cur]++]; out[i] = bit2base(nxt); cur = nxt; }
+                return out;
+            }
+        }
+        std::string out = seq;
+        std::shuffle(out.begin(), out.end(), rng);
+        return out;
+    }
     std::array<std::vector<uint8_t>, 4> adj;
-    std::vector<uint8_t> bseq; bseq.reserve(seq.size());
+    std::vector<uint8_t> bseq; bseq.reserve(L);
     for (char c : seq) { uint8_t b = base2bit(c); bseq.push_back(b < 4 ? b : 0); }
     for (size_t i = 0; i + 1 < bseq.size(); ++i) adj[bseq[i]].push_back(bseq[i + 1]);
     uint8_t last = bseq.back();
@@ -2095,6 +2259,7 @@ static inline std::string eulerian_dinuc_shuffle(const std::string& seq, uint64_
 } // namespace vernier
 #include "vernier_fast.hpp"
 #include "vernier_index_stream.hpp"
+#include "vernier_direct_v4.hpp"
 #include "vernier_projection.hpp"
 #include "vernier_assembly.hpp"
 namespace vernier {
@@ -2104,6 +2269,7 @@ public:
     int k = 14, s = 7, t = 3;
     static constexpr uint32_t B_CACHE = 16;
     bool use_64bit_pos = false;
+    bool use_64bit_off = false;
     bool is_syncmer_only = true; // true for VER4+ (only open syncmers stored in main CSR); false for legacy VER3
 
     PackedGenome genome;
@@ -2113,6 +2279,7 @@ public:
     ArrayView<uint32_t> bucket_start;
     ArrayView<uint8_t> fp_arr;
     ArrayView<uint32_t> post_off;
+    ArrayView<uint64_t> post_off64;
     ArrayView<uint32_t> postings32;
     ArrayView<uint64_t> postings64;
 
@@ -2149,11 +2316,144 @@ public:
     bool is_ver6 = false;
 
     std::unique_ptr<index_stream::Decoder> tape;
+    std::unique_ptr<direct_v4::DirectStateV4> v4;
+    bool unchecked = false;                      // a compact file of which only header and metadata have been checked
+
+    bool is_loaded() const noexcept {
+        return genome.total_len > 0 && (v4 != nullptr || bucket_start.size() >= 2);
+    }
+    size_t unique_syncmer_count() const noexcept {
+        return (v4 && fp_arr.size() == 0) ? size_t(v4->meta.n_keys) : fp_arr.size();
+    }
+    inline uint64_t get_post_off(size_t i) const noexcept {
+        return use_64bit_off ? post_off64[i] : uint64_t(post_off[i]);
+    }
+    inline size_t post_off_len() const noexcept {
+        return use_64bit_off ? post_off64.size() : post_off.size();
+    }
+
     void dense() {
         if (!tape) return;
         tape->materialize();
         tape.reset();
         release_resident();
+    }
+
+    // A compact index opens on its header and metadata alone. The rest, which mapping reads anyway, is checked in full before
+    // its first use, so that a damaged file is refused and never gives wrong counts.
+    void ready(int n_threads) {
+        if (!v4) { dense(); return; }
+        if (!unchecked) return;
+        const size_t end = mmap_size - 8ULL, words = end / 8ULL;
+        constexpr size_t STEP = INDEX_BUFFER_BYTES / sizeof(uint64_t);
+        uint64_t want = 0, sum = 0xcbf29ce484222325ULL;
+        int failed = !index_read(mmap_fd, end, &want, 8);
+        [[maybe_unused]] const int nt = std::max(1, n_threads > 0 ? n_threads : omp_get_max_threads());
+        #pragma omp parallel num_threads(nt) reduction(^:sum) reduction(|:failed)
+        {
+            std::vector<uint64_t> block(std::min(STEP, words));
+            #pragma omp for schedule(static)
+            for (size_t at = 0; at < words; at += STEP) {
+                const size_t n = std::min(STEP, words - at);
+                if (!index_read(mmap_fd, at * 8, block.data(), n * 8)) { failed = 1; continue; }
+                for (size_t i = 0; i < n; ++i) sum ^= mix64(block[i] ^ (uint64_t(at + i) + 1ULL));
+            }
+        }
+        uint8_t tail[8]{};
+        if (end > words * 8 && !index_read(mmap_fd, words * 8, tail, end - words * 8)) failed = 1;
+        for (size_t i = words * 8; i < end; ++i) sum ^= mix64(uint64_t(tail[i - words * 8]) | (uint64_t(i) << 8));
+        if (failed || sum != want) throw std::runtime_error("Corrupt VERNIER index (checksum mismatch): rebuild it with 'vernier index'");
+        unchecked = false;
+    }
+
+    void ensure_dense_csr(int n_threads = 0) {
+        if (v4) ready(n_threads);
+        if (tape) { dense(); return; }
+        if (!v4 || bucket_start.size() >= 2) return;
+        int nt = (n_threads > 0) ? n_threads : std::max(1, omp_get_max_threads());
+        const size_t n_bkts = size_t(bkt_mask) + 1ULL;
+        constexpr size_t SHARDS = 64;
+        const size_t bkts_per_sh = std::max<size_t>(1ULL, n_bkts / SHARDS);
+        struct Rec { uint64_t km, pos; };
+        std::vector<std::vector<std::vector<Rec>>> tls(static_cast<size_t>(nt), std::vector<std::vector<Rec>>(SHARDS));
+        v4->scan_stripes(genome, nt, true, [&](int tid, uint32_t id, bool, uint64_t km, uint64_t pos) {
+            if (!v4->is_primary_present(id)) return;
+            const uint32_t b = uint32_t(mix64(canon_kmer(km))) & bkt_mask;
+            tls[size_t(tid)][std::min<size_t>(SHARDS - 1, b / bkts_per_sh)].push_back({km, pos});
+        });
+        bucket_start.owned.assign(n_bkts + 1ULL, 0U);
+        fp_arr.owned.resize(size_t(v4->meta.n_keys));
+        const bool need64_off = (v4->meta.n_primary > 0xFFFFFFE0ULL);
+        use_64bit_off = need64_off;
+        if (need64_off) post_off64.owned.resize(size_t(v4->meta.n_keys) + 1ULL, 0ULL);
+        else post_off.owned.resize(size_t(v4->meta.n_keys) + 1ULL, 0U);
+        if (use_64bit_pos) postings64.owned.resize(size_t(v4->meta.n_primary));
+        else postings32.owned.resize(size_t(v4->meta.n_primary));
+
+        std::vector<size_t> sh_keys(SHARDS, 0), sh_posts(SHARDS, 0);
+        std::vector<std::vector<Rec>> merged(SHARDS);
+        #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+        for (size_t sh = 0; sh < SHARDS; ++sh) {
+            size_t tot = 0;
+            for (int t_i = 0; t_i < nt; ++t_i) tot += tls[size_t(t_i)][sh].size();
+            auto& mv = merged[sh];
+            mv.reserve(tot);
+            for (int t_i = 0; t_i < nt; ++t_i) {
+                mv.insert(mv.end(), tls[size_t(t_i)][sh].begin(), tls[size_t(t_i)][sh].end());
+                std::vector<Rec>().swap(tls[size_t(t_i)][sh]);
+            }
+            std::sort(mv.begin(), mv.end(), [&](const Rec& a, const Rec& b) {
+                const uint64_t ca = canon_kmer(a.km), cb = canon_kmer(b.km);
+                const uint32_t ba = uint32_t(mix64(ca)) & bkt_mask, bb = uint32_t(mix64(cb)) & bkt_mask;
+                if (ba != bb) return ba < bb;
+                if (ca != cb) return ca < cb;
+                if (a.km != b.km) return a.km < b.km;
+                return a.pos < b.pos;
+            });
+            size_t kc = 0;
+            for (size_t i = 0; i < mv.size(); ++i) if (i == 0 || mv[i].km != mv[i - 1].km) ++kc;
+            sh_keys[sh] = kc;
+            sh_posts[sh] = tot;
+        }
+        tls.clear();
+        std::vector<size_t> k_base(SHARDS + 1, 0), p_base(SHARDS + 1, 0);
+        for (size_t sh = 0; sh < SHARDS; ++sh) {
+            k_base[sh + 1] = k_base[sh] + sh_keys[sh];
+            p_base[sh + 1] = p_base[sh] + sh_posts[sh];
+        }
+        #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+        for (size_t sh = 0; sh < SHARDS; ++sh) {
+            const auto& mv = merged[sh];
+            const size_t b_lo = sh * bkts_per_sh;
+            const size_t b_hi = (sh + 1 == SHARDS) ? n_bkts : std::min(n_bkts, (sh + 1) * bkts_per_sh);
+            size_t k_cur = k_base[sh], p_cur = p_base[sh], i = 0;
+            for (size_t b = b_lo; b < b_hi; ++b) {
+                bucket_start.owned[b] = uint32_t(k_cur);
+                while (i < mv.size() && (uint32_t(mix64(canon_kmer(mv[i].km))) & bkt_mask) == b) {
+                    size_t j = i + 1;
+                    while (j < mv.size() && mv[j].km == mv[i].km) ++j;
+                    fp_arr.owned[k_cur] = uint8_t(mix64(mv[i].km) >> 56);
+                    if (need64_off) post_off64.owned[k_cur] = p_cur;
+                    else post_off.owned[k_cur] = uint32_t(p_cur);
+                    for (size_t q = i; q < j; ++q) {
+                        if (use_64bit_pos) postings64.owned[p_cur++] = mv[q].pos;
+                        else postings32.owned[p_cur++] = uint32_t(mv[q].pos);
+                    }
+                    ++k_cur;
+                    i = j;
+                }
+            }
+            std::vector<Rec>().swap(merged[sh]);
+        }
+        bucket_start.owned[n_bkts] = uint32_t(k_base[SHARDS]);
+        if (need64_off) post_off64.owned[k_base[SHARDS]] = p_base[SHARDS];
+        else post_off.owned[k_base[SHARDS]] = uint32_t(p_base[SHARDS]);
+        bucket_start.bind_owned();
+        fp_arr.bind_owned();
+        post_off.bind_owned();
+        post_off64.bind_owned();
+        postings32.bind_owned();
+        postings64.bind_owned();
     }
 
     VernierIndex() = default;
@@ -2168,10 +2468,14 @@ public:
     }
     void unmap_backing() {
         tape.reset();
+        v4.reset();
+        unchecked = false;
+        use_64bit_off = false;
         genome.bits.clear();
         bucket_start.clear();
         fp_arr.clear();
         post_off.clear();
+        post_off64.clear();
         postings32.clear();
         postings64.clear();
         l2_keys.clear();
@@ -2197,6 +2501,7 @@ public:
         return use_64bit_pos ? postings64[i] : uint64_t(postings32[i]);
     }
     inline size_t num_postings() const {
+        if (v4 && postings32.size() == 0 && postings64.size() == 0) return size_t(v4->meta.n_primary);
         return use_64bit_pos ? postings64.size() : postings32.size();
     }
 
@@ -2328,7 +2633,16 @@ public:
         int nt = (n_threads > 0) ? n_threads : omp_get_max_threads(); (void)nt;
         double t0 = omp_get_wtime();
 
-        genome.load_fasta(fasta_path);
+        direct_v4::OptionalScratch fasta_page;
+        void* paged_dna_map = nullptr;
+        size_t paged_dna_sz = 0;
+        genome.load_fasta(fasta_path, streaming ? fasta_page.fd : -1,
+                          streaming ? &paged_dna_map : nullptr, streaming ? &paged_dna_sz : nullptr);
+        if (paged_dna_map != nullptr) {
+            packed_base = paged_dna_map;
+            packed_size = paged_dna_sz;
+            private_image = true;
+        }
 
         use_64bit_pos = (genome.total_len > 4294000000ULL);
         is_ver6 = true;
@@ -2343,16 +2657,33 @@ public:
         while (uint64_t(n_bkts) * 6ULL < est_uniq && n_bkts < (1U << 25)) n_bkts <<= 1;
         bkt_mask = n_bkts - 1;
         if (streaming && packed_layout()) {
-            index_stream::construction::Image archive;
             gtf = GTFModel{};
+            void* img_base = nullptr;
+            size_t img_sz = 0;
+            int img_fd = -1;
             {
-                index_stream::construction::Compiler<VernierIndex> compiler(*this, nt, t0);
-                compiler.run(archive.path, gtf_path);
+                auto empty_sha = [](const direct_v4::HeaderV4&, const std::vector<uint64_t>&, const std::vector<uint64_t>&) {
+                    return std::string();
+                };
+                direct_v4::CompilerV4<VernierIndex, decltype(empty_sha)> compiler(*this, nt, t0, empty_sha);
+                std::tie(img_base, img_sz, img_fd) = compiler.run(gtf_path);
             }
-            gtf = GTFModel{};
-            load(archive.path, true, nt);
+            if (fasta_page.fd >= 0) { ::close(fasta_page.fd); fasta_page.fd = -1; }
+            unmap_backing();
+            load_v4_mapped(img_fd, img_base, img_sz, nt);
             private_image = true;
             return;
+        }
+        if (paged_dna_map != nullptr) {
+            // Non-packed build (e.g. k=15 or k>=18): copy paged DNA into owned vector if needed
+            const size_t nw = paged_dna_sz / sizeof(uint64_t);
+            genome.bits.owned.resize(nw);
+            std::memcpy(genome.bits.owned.data(), paged_dna_map, paged_dna_sz);
+            genome.bits.bind_owned();
+            ::munmap(paged_dna_map, paged_dna_sz);
+            packed_base = nullptr;
+            packed_size = 0;
+            private_image = false;
         }
         gtf.load_gtf(gtf_path, genome);
 
@@ -2469,16 +2800,20 @@ public:
                 struct stat st_b{}; stat(shard_paths[sh].c_str(), &st_b);
                 total_recs_all += static_cast<size_t>(st_b.st_size) / (compact8 ? sizeof(Rec8) : sizeof(Rec16));
             }
+            use_64bit_off = (total_recs_all > 0xFFFFFFE0ULL);
             bucket_start.owned.assign(n_bkts + 1, 0);
             fp_arr.owned.clear(); fp_arr.owned.reserve(size_t(total_recs_all * 0.44) + 1024);
-            post_off.owned.clear(); post_off.owned.reserve(size_t(total_recs_all * 0.44) + 1025);
+            post_off.owned.clear(); post_off64.owned.clear();
+            if (use_64bit_off) post_off64.owned.reserve(size_t(total_recs_all * 0.44) + 1025);
+            else post_off.owned.reserve(size_t(total_recs_all * 0.44) + 1025);
             postings32.owned.clear(); postings64.owned.clear();
             if (use_64bit_pos) postings64.owned.reserve(total_recs_all);
             else postings32.owned.reserve(total_recs_all);
 
             hfp = std::fopen(heavy_path.c_str(), "wb");
             if (!hfp) throw std::runtime_error("Cannot open heavy repeat temp file");
-            uint32_t key_cur = 0, post_cur = 0;
+            uint32_t key_cur = 0;
+            uint64_t post_cur = 0;
             std::vector<uint64_t> hk, ho, hp64;           // frequent seeds in build order: k-mer, first posting, postings
             std::vector<uint32_t> hp32;
 
@@ -2543,8 +2878,8 @@ public:
                                     uint32_t store = static_cast<uint32_t>(j - i);
                                     bcnt[bkt]++;
                                     fp_arr.owned.push_back(static_cast<uint8_t>(h >> 56));
-                                    if (uint64_t(post_cur) + store > 0xFFFFFFF0ULL) throw std::runtime_error("Total index postings exceed 32-bit CSR offset limit");
-                                    post_off.owned.push_back(post_cur);
+                                    if (use_64bit_off) post_off64.owned.push_back(post_cur);
+                                    else post_off.owned.push_back(static_cast<uint32_t>(post_cur));
                                     post_cur += store;
                                     if (use_64bit_pos) {
                                         for (size_t p = i; p < j; ++p) postings64.owned.push_back(sv[p].pos);
@@ -2585,7 +2920,8 @@ public:
                 }
             }
             bucket_start.owned[n_bkts] = key_cur;
-            post_off.owned.push_back(post_cur);
+            if (use_64bit_off) post_off64.owned.push_back(post_cur);
+            else post_off.owned.push_back(static_cast<uint32_t>(post_cur));
             if (hfp) { if (std::fclose(hfp) != 0) throw std::runtime_error("Failed closing heavy temp file"); hfp = nullptr; }
             ho.push_back(use_64bit_pos ? hp64.size() : hp32.size());
             build_frequent(hk, ho, hp32, hp64, nt);
@@ -2650,6 +2986,7 @@ public:
             bucket_start.bind_owned();
             fp_arr.bind_owned();
             post_off.bind_owned();
+            post_off64.bind_owned();
             postings32.bind_owned();
             postings64.bind_owned();
             l2_keys.bind_owned();
@@ -2675,7 +3012,7 @@ public:
         const uint64_t e = 32ULL * (uint64_t(block) + 1ULL);
         return pos >= e ? ~genome.get_word32_lsb(pos - e) : 0ULL;
     }
-    inline uint64_t hv_posting(uint64_t i) const { return use_64bit_pos ? hv_pos64[i] : uint64_t(hv_pos32[i]); }
+    inline uint64_t hv_posting(uint64_t i) const { if (v4) return v4->hv_at(i); return use_64bit_pos ? hv_pos64[i] : uint64_t(hv_pos32[i]); }
 
     void build_frequent(const std::vector<uint64_t>& hk, const std::vector<uint64_t>& ho, std::vector<uint32_t>& hp32, std::vector<uint64_t>& hp64, int nt) {
         (void)nt;
@@ -2724,7 +3061,10 @@ public:
         jraw.reserve(gtf.edges.size() * 4);
         std::vector<uint8_t> jbuf(jlen);
         std::vector<std::pair<uint32_t, uint64_t>> jsync;
+        const bool ext_dna_j = genome.bits.owned.empty() && genome.bits.data() != nullptr;
         for (size_t ei = 0; ei < gtf.edges.size(); ++ei) {
+            if (ext_dna_j && (ei & 32767ULL) == 32767ULL)
+                madvise(const_cast<uint64_t*>(genome.bits.data()), genome.bits.size() * sizeof(uint64_t), MADV_DONTNEED);
             const auto& e = gtf.edges[ei];
             if (e.donor < half || e.acceptor + half > genome.total_len || e.acceptor <= e.donor + 20) continue;
             if (genome.has_n(e.donor - half, half) || genome.has_n(e.acceptor, half)) continue;
@@ -2807,7 +3147,7 @@ public:
 
     void write_header(std::ostream& os, const std::array<uint64_t, 15>* entries = nullptr) const {
         uint32_t magic = 0x56455236U; // "VER6"
-        uint8_t flags = use_64bit_pos ? 1 : 0;
+        uint8_t flags = static_cast<uint8_t>((use_64bit_pos ? 1 : 0) | (use_64bit_off ? 2 : 0));
         os.write(reinterpret_cast<const char*>(&magic), 4);
         os.write(reinterpret_cast<const char*>(&k), 4);
         os.write(reinterpret_cast<const char*>(&s), 4);
@@ -2840,7 +3180,7 @@ public:
 
         // Record sizes of all 15 aligned zero-copy mmap arrays
         uint64_t sizes[15] = {
-            genome.bits.size(), bucket_start.size(), fp_arr.size(), post_off.size(),
+            genome.bits.size(), bucket_start.size(), fp_arr.size(), post_off_len(),
             use_64bit_pos ? postings64.size() : postings32.size(),
             l2_keys.size(), l2_off.size(), l2_vals.size(),
             junc_bkt.size(), junc_keys.size(), junc_off.size(), junc_vals.size(),
@@ -2850,26 +3190,31 @@ public:
     }
 
     bool packed_layout() const {
-        return is_ver6 && !use_64bit_pos && k == 16 && s == 8 && t == 4 &&
-               genome.total_len <= UINT32_MAX && size_t(bkt_mask) + 1 >= index_stream::PARTS;
+        return is_ver6 && ((k == 16 && s == 8 && t == 4) || (k == 17 && s == 9 && t == 4)) &&
+               genome.total_len < (1ULL << 40) && size_t(bkt_mask) + 1 >= index_stream::PARTS;
     }
 
-    void save(const std::string& path) const {
+    void save(const std::string& path, int n_threads = 0) const {
         std::ofstream os(path, std::ios::binary);
         if (!os) throw std::runtime_error("Cannot open index for write: " + path);
+        if (v4 && mmap_base != nullptr && mmap_base != MAP_FAILED) {
+            index_stream::Output{os}.mapped_pages(mmap_base, mmap_size);
+            os.close();
+            if (!os) throw std::runtime_error("Cannot write compact V4 reference: " + path);
+            return;
+        }
         if (private_image) {
             index_stream::Output{os}.mapped_pages(packed_base, packed_size);
             os.close();
             if (!os) throw std::runtime_error("Cannot write compact reference: " + path);
             return;
         }
-        const bool packed = packed_layout();
-        if (packed) {
-            std::ostringstream prefix(std::ios::binary);
-            write_header(prefix);
-            if (!prefix) throw std::runtime_error("Cannot serialize reference metadata");
-            index_stream::Output{os}.encode(*this, std::move(prefix).str());
-        } else {
+        if (packed_layout()) {
+            os.close();
+            direct_v4::encode_v4_from_dense(*this, path, n_threads > 0 ? n_threads : omp_get_max_threads());
+            return;
+        }
+        {
             write_header(os);
             auto pad64 = [&]() {
                 uint64_t pos = static_cast<uint64_t>(os.tellp());
@@ -2886,7 +3231,7 @@ public:
             write_arr(genome.bits);
             write_arr(bucket_start);
             write_arr(fp_arr);
-            write_arr(post_off);
+            if (use_64bit_off) write_arr(post_off64); else write_arr(post_off);
             if (use_64bit_pos) write_arr(postings64); else write_arr(postings32);
             write_arr(l2_keys);
             write_arr(l2_off);
@@ -3016,6 +3361,95 @@ public:
         build_frequent(keys, starts, p32, p64, nt);
     }
 
+    void load_v4_mapped(int fd, void* mapped, size_t fsz, int n_threads) {
+        mmap_base = mapped;
+        mmap_size = fsz;
+        mmap_fd = fd;
+        const uint8_t* base = static_cast<const uint8_t*>(mapped);
+        const size_t payload_end = fsz - 8ULL;
+        try {
+            auto st = direct_v4::load_v4(
+                fd, base, payload_end,
+                junc_bkt.owned, junc_keys.owned, junc_off.owned, junc_vals.owned,
+                hv_keys.owned, hv_off.owned,
+                n_threads > 0 ? n_threads : omp_get_max_threads()
+            );
+            junc_bkt.bind_owned(); junc_keys.bind_owned(); junc_off.bind_owned(); junc_vals.bind_owned();
+            hv_keys.bind_owned(); hv_off.bind_owned();
+
+            std::istringstream is(std::move(st->header_blob), std::ios::binary);
+            uint32_t magic = 0; uint8_t flags = 0;
+            if (!is.read(reinterpret_cast<char*>(&magic), 4) || magic != 0x56455236U)
+                throw std::runtime_error("Invalid embedded VER6 header in V4 index");
+            is_ver6 = true;
+            is_syncmer_only = true;
+            is.read(reinterpret_cast<char*>(&k), 4);
+            is.read(reinterpret_cast<char*>(&s), 4);
+            is.read(reinterpret_cast<char*>(&t), 4);
+            is.read(reinterpret_cast<char*>(&bkt_mask), 4);
+            is.read(reinterpret_cast<char*>(&flags), 1);
+            use_64bit_pos = (flags & 1) != 0;
+            use_64bit_off = (flags & 2) != 0;
+            is.read(reinterpret_cast<char*>(&build_sec), 8);
+            is.read(reinterpret_cast<char*>(&genome.total_len), 8);
+            uint32_t nc = 0; is.read(reinterpret_cast<char*>(&nc), 4);
+            if (!is.good() || nc == 0 || nc > 10000000U || genome.total_len != st->meta.length)
+                throw std::runtime_error("Corrupt contig header in V4 index");
+            genome.chroms.resize(nc); genome.chrom_id.clear();
+            for (uint32_t i = 0; i < nc; ++i) {
+                uint32_t nl = 0;
+                if (!is.read(reinterpret_cast<char*>(&nl), 4) || nl > 65536U)
+                    throw std::runtime_error("Corrupt chrom name length in V4 index");
+                genome.chroms[i].name.resize(nl);
+                is.read(genome.chroms[i].name.data(), nl);
+                is.read(reinterpret_cast<char*>(&genome.chroms[i].offset), 8);
+                is.read(reinterpret_cast<char*>(&genome.chroms[i].length), 8);
+                genome.chrom_id[genome.chroms[i].name] = i;
+            }
+            uint64_t nn = 0; is.read(reinterpret_cast<char*>(&nn), 8);
+            if (!is.good() || nn > 50000000ULL) throw std::runtime_error("Corrupt N-run header in V4 index");
+            genome.n_runs.resize(nn);
+            if (nn) is.read(reinterpret_cast<char*>(genome.n_runs.data()), static_cast<std::streamsize>(nn * 16ULL));
+            uint64_t prev = 0;
+            for (const auto& [begin_n, end_n] : genome.n_runs) {
+                if (begin_n < prev || begin_n >= end_n || end_n > genome.total_len)
+                    throw std::runtime_error("Corrupt N-run bounds in V4 index");
+                prev = end_n;
+            }
+            if (!is.read(reinterpret_cast<char*>(genome.bg_freq), sizeof(genome.bg_freq)) ||
+                !is.read(reinterpret_cast<char*>(&junc_bkt_mask), 4) ||
+                !is.read(reinterpret_cast<char*>(&gtf.mean_annot_junc_bits), 8))
+                throw std::runtime_error("Truncated V4 metadata header");
+            gtf.read_bin(is, genome.total_len, genome.chroms.size());
+            uint64_t sizes[15] = {0};
+            if (!is.read(reinterpret_cast<char*>(sizes), sizeof(sizes)) ||
+                static_cast<uint64_t>(is.tellg()) != st->meta.header_bytes ||
+                !std::equal(st->meta.entries.begin(), st->meta.entries.end(), sizes))
+                throw std::runtime_error("Inconsistent V4 metadata dimensions");
+
+            uint64_t past = 0;
+            for (const auto& c : genome.chroms) {
+                if (c.offset < past || c.offset > genome.total_len || c.length > genome.total_len - c.offset)
+                    throw std::runtime_error("Invalid V4 chromosome bounds");
+                past = c.offset + c.length;
+            }
+            if (junc_bkt.size() >= 2 && (junc_bkt.size() != size_t(junc_bkt_mask) + 2 ||
+                junc_off.size() != junc_keys.size() + 1 ||
+                junc_bkt[junc_bkt.size() - 1] > junc_keys.size() ||
+                junc_off[junc_off.size() - 1] > junc_vals.size()))
+                throw std::runtime_error("Corrupt V4 junction syncmer dimensions");
+
+            genome.bits.bind_ext(st->dna, size_t(st->meta.entries[0]));
+            genome.build_fast_tables();
+            gtf.restore_pwm_bounds_cached(st->meta.mean_annot_junc_bits, st->meta.mean_annot_pwm_bits);
+            v4 = std::move(st);
+            if (fd >= 0) release_resident();
+        } catch (...) {
+            unmap_backing();
+            throw;
+        }
+    }
+
     void load(const std::string& path, bool streaming = false, int n_threads = 0) {
         unmap_backing();
         struct FdGuard {
@@ -3032,6 +3466,9 @@ public:
         // Zero-copy mmap first so we can verify the 64-bit integrity checksum BEFORE trusting ANY header field!
         void* mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fg.fd, 0);
         if (mapped == MAP_FAILED) throw std::runtime_error("mmap failed on VERNIER index: " + path);
+#ifdef MADV_HUGEPAGE
+        madvise(mapped, fsz, MADV_HUGEPAGE);
+#endif
         mmap_base = mapped; mmap_size = fsz;
 
         const uint8_t* base = static_cast<const uint8_t*>(mapped);
@@ -3051,6 +3488,36 @@ public:
                 throw std::runtime_error("Invalid or unsupported VERNIER index magic (expected VER5 or VER6)");
             }
         }
+        // Header and metadata of a compact index are checked here, the rest in ready().
+        if (packed && fsz >= sizeof(direct_v4::HeaderV4) + 12ULL) {
+            uint32_t packed_ver = 0;
+            std::memcpy(&packed_ver, base + 4, sizeof(packed_ver));
+            if (packed_ver == direct_v4::VERSION_V4) {
+                // Small files are read whole at once.
+                bool ok_v4 = direct_v4::verify_v4_fast_integrity(fg.fd, base, fsz, (n_threads > 0) ? n_threads : omp_get_max_threads());
+                if (ok_v4 && fsz <= (8ULL << 20)) {
+                    const size_t pe = fsz - 8ULL;
+                    uint64_t exp_c = 0; std::memcpy(&exp_c, base + pe, 8);
+                    uint64_t act_c = 0xcbf29ce484222325ULL;
+                    const size_t nw = pe / 8ULL;
+                    for (size_t i = 0; i < nw; ++i) {
+                        uint64_t w = 0; std::memcpy(&w, base + i * 8, 8);
+                        act_c ^= mix64(w ^ (uint64_t(i) + 1ULL));
+                    }
+                    for (size_t i = nw * 8ULL; i < pe; ++i) act_c ^= mix64(uint64_t(base[i]) | (uint64_t(i) << 8));
+                    ok_v4 = (act_c == exp_c);
+                }
+                if (!ok_v4) {
+                    unmap_backing();
+                    throw std::runtime_error("Corrupt VERNIER index (checksum mismatch): " + path);
+                }
+                int take_fd = std::exchange(fg.fd, -1);
+                load_v4_mapped(take_fd, mapped, fsz, n_threads);
+                unchecked = fsz > (8ULL << 20);
+                return;
+            }
+        }
+
         // Verify trailing 8-byte FNV-1a checksum & "VERE" trailer (rejects 100% of truncated or bit-flipped files!)
         size_t payload_end = fsz - 8;
         uint64_t expected_csum = 0;
@@ -3077,6 +3544,15 @@ public:
             throw std::runtime_error("Corrupt VERNIER index (checksum mismatch): " + path);
         }
 
+        if (packed && payload_end >= sizeof(direct_v4::HeaderV4)) {
+            uint32_t packed_ver = 0;
+            std::memcpy(&packed_ver, base + 4, sizeof(packed_ver));
+            if (packed_ver == direct_v4::VERSION_V4) {
+                int take_fd = std::exchange(fg.fd, -1);
+                load_v4_mapped(take_fd, mapped, fsz, n_threads);
+                return;
+            }
+        }
         std::unique_ptr<index_stream::Decoder> decoder;
         std::istringstream embedded;
         std::ifstream file;
@@ -3102,6 +3578,7 @@ public:
         is.read(reinterpret_cast<char*>(&bkt_mask), 4);
         is.read(reinterpret_cast<char*>(&flags), 1);
         use_64bit_pos = (flags & 1) != 0;
+        use_64bit_off = (flags & 2) != 0;
         is.read(reinterpret_cast<char*>(&build_sec), 8);
 
         // Strict header parameter validation
@@ -3186,7 +3663,8 @@ public:
         if (!packed) bind_t(genome.bits, sizes[0]);
         bind_t(bucket_start, sizes[1]);
         bind_t(fp_arr, sizes[2]);
-        bind_t(post_off, sizes[3]);
+        if (use_64bit_off) { post_off.clear(); bind_t(post_off64, sizes[3]); }
+        else { post_off64.clear(); bind_t(post_off, sizes[3]); }
         if (use_64bit_pos) { postings32.clear(); bind_t(postings64, sizes[4]); }
         else { postings64.clear(); bind_t(postings32, sizes[4]); }
         bind_t(l2_keys, sizes[5]);
@@ -3216,14 +3694,14 @@ public:
         std::memcpy(&trailer, base + off, 4);
         if (trailer != 0x56455245U ||
             bucket_start.size() != size_t(bkt_mask) + 2 ||
-            post_off.size() != fp_arr.size() + 1 ||
+            post_off_len() != fp_arr.size() + 1 ||
             l2_off.size() != l2_keys.size() + 1 ||
             genome.bits.size() < (genome.total_len + 31ULL) / 32ULL) {
             unmap_backing(); throw std::runtime_error("Corrupt VERNIER index CSR dimensions or trailer");
         }
         // Validate CSR terminal offsets match array lengths
         if (bucket_start[bucket_start.size() - 1] > fp_arr.size() ||
-            post_off[post_off.size() - 1] > num_postings() ||
+            get_post_off(post_off_len() - 1) > num_postings() ||
             l2_off[l2_off.size() - 1] > l2_vals.size()) {
             unmap_backing(); throw std::runtime_error("Corrupt VERNIER index CSR terminal offset");
         }
@@ -3238,17 +3716,17 @@ public:
         mmap_fd = std::exchange(fg.fd, -1);
     }
 
-    inline bool lookup(uint64_t km, uint32_t& po_out, uint32_t& cnt_out) const {
+    inline bool lookup(uint64_t km, uint64_t& po_out, uint32_t& cnt_out) const {
         uint64_t h = mix64(km);
         uint32_t bkt = static_cast<uint32_t>(mix64(canon_kmer(km))) & bkt_mask;
         uint8_t fp = static_cast<uint8_t>(h >> 56);
         uint32_t lo = bucket_start[bkt], hi = bucket_start[bkt + 1];
         for (uint32_t i = lo; i < hi; ++i) {
             if (fp_arr[i] == fp) {
-                uint32_t po = post_off[i];
+                uint64_t po = get_post_off(i);
                 if (genome.get_kmer(get_posting(po), k) == km) {
                     po_out = po;
-                    cnt_out = post_off[i + 1] - po;
+                    cnt_out = static_cast<uint32_t>(get_post_off(i + 1) - po);
                     return true;
                 }
             }
@@ -3257,6 +3735,7 @@ public:
     }
 
     inline std::pair<uint32_t, uint32_t> lookup_l2(uint64_t pk) const {
+        if (v4) return v4->iso.find32(pk);
         if (l2_keys.empty()) return {0, 0};
         const uint64_t* it = std::lower_bound(l2_keys.data(), l2_keys.data() + l2_keys.size(), pk);
         if (it == l2_keys.data() + l2_keys.size() || *it != pk) return {0, 0};
@@ -3290,7 +3769,7 @@ public:
         if (ns == 0) return;
         constexpr size_t PIPE = 64;
         struct Stage { uint32_t qp; uint64_t km; uint32_t lo; uint32_t hi; uint8_t fp; };
-        struct Cand { uint32_t qp; uint64_t km; uint32_t po; uint32_t cnt; uint32_t si; };
+        struct Cand { uint32_t qp; uint64_t km; uint64_t po; uint32_t cnt; uint32_t si; };
         Stage st[PIPE];
         Cand cands[PIPE * 2];
         for (size_t base = 0; base < ns; base += PIPE) {
@@ -3314,12 +3793,13 @@ public:
                 uint8_t fp = st[i].fp;
                 for (uint32_t j = lo; j < hi; ++j) {
                     if (fp_arr.ptr[j] == fp) {
-                        __builtin_prefetch(&post_off.ptr[j], 0, 1);
+                        if (use_64bit_off) __builtin_prefetch(&post_off64.ptr[j], 0, 1);
+                        else __builtin_prefetch(&post_off.ptr[j], 0, 1);
                         if (nc < PIPE * 2) cands[nc++] = {st[i].qp, st[i].km, j, 0U, static_cast<uint32_t>(i)};
                         else {
-                            uint32_t po = post_off.ptr[j];
+                            uint64_t po = get_post_off(j);
                             if (genome.get_kmer(get_posting(po), k) == st[i].km) {
-                                hits.push_back({st[i].qp, st[i].km, posting_data(po, post_off.ptr[j + 1] - po)});
+                                hits.push_back({st[i].qp, st[i].km, posting_data(po, uint32_t(get_post_off(j + 1) - po))});
                                 break;
                             }
                         }
@@ -3327,10 +3807,10 @@ public:
                 }
             }
             for (size_t c = 0; c < nc; ++c) {
-                uint32_t j = cands[c].po;
-                uint32_t po = post_off.ptr[j];
+                uint32_t j = static_cast<uint32_t>(cands[c].po);
+                uint64_t po = get_post_off(j);
                 cands[c].po = po;
-                cands[c].cnt = post_off.ptr[j + 1] - po;
+                cands[c].cnt = uint32_t(get_post_off(j + 1) - po);
                 if (use_64bit_pos) __builtin_prefetch(&postings64.ptr[po], 0, 1);
                 else __builtin_prefetch(&postings32.ptr[po], 0, 1);
             }
@@ -3396,8 +3876,8 @@ public:
         }
         constexpr size_t PIPE = 128, NC = 6 * PIPE;
         struct Stage { uint32_t lo, hi; uint8_t fp[2]; };
-        struct Cand { uint32_t po, cnt; uint16_t si; uint8_t dir; };
-        struct Found { uint32_t po, cnt; };
+        struct Cand { uint64_t po; uint32_t cnt; uint16_t si; uint8_t dir; };
+        struct Found { uint64_t po; uint32_t cnt; };
         Stage st[PIPE];
         Cand cd[NC];
         Found found[PIPE][2];
@@ -3437,17 +3917,21 @@ public:
                     const uint8_t f = fp_arr.ptr[j];
                     for (int d = 0; d < 2; ++d) {
                         if (f != x.fp[d]) continue;
-                        if (nc < NC) { cd[nc++] = {j, 0U, static_cast<uint16_t>(i), static_cast<uint8_t>(d)}; __builtin_prefetch(&post_off.ptr[j], 0, 1); }
-                        else if (found[i][d].cnt == 0) {
-                            const uint32_t po = post_off.ptr[j];
-                            if (genome.get_kmer(get_posting(po), k) == it[i].km[d]) found[i][d] = {po, post_off.ptr[j + 1] - po};
+                        if (nc < NC) {
+                            cd[nc++] = {j, 0U, static_cast<uint16_t>(i), static_cast<uint8_t>(d)};
+                            if (use_64bit_off) __builtin_prefetch(&post_off64.ptr[j], 0, 1);
+                            else __builtin_prefetch(&post_off.ptr[j], 0, 1);
+                        } else if (found[i][d].cnt == 0) {
+                            const uint64_t po = get_post_off(j);
+                            if (genome.get_kmer(get_posting(po), k) == it[i].km[d]) found[i][d] = {po, uint32_t(get_post_off(j + 1) - po)};
                         }
                     }
                 }
             }
             for (size_t c = 0; c < nc; ++c) {
-                const uint32_t j = cd[c].po, po = post_off.ptr[j];
-                cd[c].po = po; cd[c].cnt = post_off.ptr[j + 1] - po;
+                const uint32_t j = uint32_t(cd[c].po);
+                const uint64_t po = get_post_off(j);
+                cd[c].po = po; cd[c].cnt = uint32_t(get_post_off(j + 1) - po);
                 if (use_64bit_pos) __builtin_prefetch(&postings64.ptr[po], 0, 1);
                 else __builtin_prefetch(&postings32.ptr[po], 0, 1);
             }
@@ -3512,7 +3996,7 @@ public:
         // 4-stage software-pipelined lookup to hide dependent DRAM latency across syncmers
         constexpr size_t PIPE = 64;
         struct Stage { uint32_t qp; uint64_t km; uint32_t lo; uint32_t hi; uint8_t fp; };
-        struct Cand { uint32_t qp; uint64_t km; uint32_t po; uint32_t cnt; uint32_t si; };
+        struct Cand { uint32_t qp; uint64_t km; uint64_t po; uint32_t cnt; uint32_t si; };
         Stage st[PIPE];
         Cand cands[PIPE * 2];
         for (size_t base = 0; base < ns; base += PIPE) {
@@ -3536,12 +4020,13 @@ public:
                 uint8_t fp = st[i].fp;
                 for (uint32_t j = lo; j < hi; ++j) {
                     if (fp_arr.ptr[j] == fp) {
-                        __builtin_prefetch(&post_off.ptr[j], 0, 1);
+                        if (use_64bit_off) __builtin_prefetch(&post_off64.ptr[j], 0, 1);
+                        else __builtin_prefetch(&post_off.ptr[j], 0, 1);
                         if (nc < PIPE * 2) cands[nc++] = {st[i].qp, st[i].km, j, 0U, static_cast<uint32_t>(i)};
                         else {
-                            uint32_t po = post_off.ptr[j];
+                            uint64_t po = get_post_off(j);
                             if (genome.get_kmer(get_posting(po), k) == st[i].km) {
-                                hits.push_back({st[i].qp, st[i].km, posting_data(po, post_off.ptr[j + 1] - po)});
+                                hits.push_back({st[i].qp, st[i].km, posting_data(po, uint32_t(get_post_off(j + 1) - po))});
                                 break;
                             }
                         }
@@ -3549,10 +4034,10 @@ public:
                 }
             }
             for (size_t c = 0; c < nc; ++c) {
-                uint32_t j = cands[c].po;
-                uint32_t po = post_off.ptr[j];
+                uint32_t j = static_cast<uint32_t>(cands[c].po);
+                uint64_t po = get_post_off(j);
                 cands[c].po = po;
-                cands[c].cnt = post_off.ptr[j + 1] - po;
+                cands[c].cnt = uint32_t(get_post_off(j + 1) - po);
                 if (use_64bit_pos) __builtin_prefetch(&postings64.ptr[po], 0, 1);
                 else __builtin_prefetch(&postings32.ptr[po], 0, 1);
             }
@@ -3617,7 +4102,7 @@ public:
                 kv = ((kv << 2) | qbuf[i]) & kmask;
                 if (++valid >= k) {
                     uint32_t qp = i - k + 1;
-                    uint32_t po = 0, cnt = 0;
+                    uint64_t po = 0; uint32_t cnt = 0;
                     if (lookup(kv, po, cnt)) hits.push_back({qp, kv, posting_data(po, cnt)});
                 }
             }
@@ -3797,10 +4282,14 @@ public:
                         uint32_t l2_tot = (hi - lo) + (rhi - rlo);
                         float w = static_cast<float>(std::max(0.5, log2G - std::log2(double(l2_tot))));
                         const uint64_t* vals;
+                        thread_local std::vector<uint64_t> pairs;
                         if (projection) {
-                            thread_local std::vector<uint64_t> pairs;
                             pairs.resize(hi - lo);
                             if (!projection->pair_positions(lo, hi, pairs.data())) continue;
+                            vals = pairs.data();
+                        } else if (v4) {
+                            pairs.resize(hi - lo);
+                            for (uint32_t p_i = lo; p_i < hi; ++p_i) pairs[p_i - lo] = v4->iso.position_at(p_i);
                             vals = pairs.data();
                         } else vals = l2_vals.data() + lo;
                         for (uint32_t p = 0; p < hi - lo; ++p) {
@@ -3850,7 +4339,7 @@ public:
             // Agreement at a position, up to n bases, and which way it differs after that.
             auto at = [&](uint64_t i) { return rs.projection ? rs.projection->repeat_position(i) : hv_posting(i); };
             auto reversed = [&](uint64_t i, uint64_t pos) {
-                return rs.projection ? rs.projection->reverse(i) : genome.get_kmer(pos, k) != km;
+                return (rs.projection && rs.projection->has_repeat_tiles()) ? rs.projection->reverse(i) : genome.get_kmer(pos, k) != km;
             };
             int side = 0;
             const auto agree = [&](uint64_t i, uint32_t n) -> uint32_t {
@@ -3866,7 +4355,7 @@ public:
                 return n;
             };
             uint64_t lo = g0, hi = g1;
-            if (rs.projection) rs.projection->narrow(lo, hi, want[0], m, [&](uint64_t i) { agree(i, m); return side < 0; });
+            if (rs.projection && rs.projection->has_repeat_tiles()) rs.projection->narrow(lo, hi, want[0], m, [&](uint64_t i) { agree(i, m); return side < 0; });
             uint32_t best = 0;
             while (lo < hi) {
                 const uint64_t mid = lo + (hi - lo) / 2;
@@ -3948,7 +4437,7 @@ public:
                 const uint32_t ext_b = len - uint32_t(k);
                 const uint32_t q0 = rev ? L - (qp + len) : qp;
                 const uint64_t r0 = rev ? pos - ext_b : pos;
-                if (!rs.projection || !rs.projection->clear(i) || !dyn_keep.empty()) {
+                if (!rs.projection || !rs.projection->has_repeat_tiles() || !rs.projection->clear(i) || !dyn_keep.empty()) {
                     uint64_t loc = 0; const uint32_t cid = genome.global_to_chrom(pos, loc);
                     const uint64_t c_lo = genome.chroms[cid].offset, c_hi = c_lo + genome.chroms[cid].length;
                     if ((rev && pos < c_lo + ext_b) || r0 + len > c_hi || genome.has_n(r0, len)) continue;
@@ -4030,8 +4519,14 @@ public:
     }
 
     size_t mem_bytes() const {
+        if (v4 && bucket_start.size() == 0) {
+            return mmap_size + gtf.mem_bytes() +
+                   hv_keys.size() * 8 + hv_off.size() * 8 +
+                   v4->iso.keys.size() * 8 + v4->iso.starts.size() * 8 + v4->iso.pos_lo.size() * 4 + v4->iso.pos_hi.size() +
+                   junc_bkt.size() * 4 + junc_keys.size() * 8 + junc_off.size() * 4 + junc_vals.size() * 8;
+        }
         return genome.mem_bytes() + gtf.mem_bytes() +
-               bucket_start.size() * 4 + fp_arr.size() + post_off.size() * 4 +
+               bucket_start.size() * 4 + fp_arr.size() + post_off.size() * 4 + post_off64.size() * 8 +
                (use_64bit_pos ? postings64.size() * 8 : postings32.size() * 4) +
                l2_keys.size() * 8 + l2_off.size() * 4 + l2_vals.size() * 8 +
                hv_keys.size() * 8 + hv_off.size() * 8 + hv_pos32.size() * 4 + hv_pos64.size() * 8 +
@@ -6443,7 +6938,7 @@ static inline AlignmentResult align_seeded(
 ) {
     AlignmentResult best;
     const uint32_t L = static_cast<uint32_t>(seq.size());
-    if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2 || L < uint32_t(idx.k)) return best;
+    if (!idx.is_loaded() || L < uint32_t(idx.k)) return best;
     const std::string& rc_seq = rs.rc_seq;
     auto& qbuf = rs.qbuf;
     auto& syncs = rs.syncs;
@@ -7103,7 +7598,7 @@ static inline AlignmentResult align_read_fast(
     bool best_only = false,
     const VernierIndex::Projection* projection = nullptr
 ) {
-    if (idx.genome.total_len == 0 || idx.bucket_start.size() < 2 || seq.size() < size_t(idx.k)) return AlignmentResult();
+    if (!idx.is_loaded() || seq.size() < size_t(idx.k)) return AlignmentResult();
     thread_local VernierIndex::ReadSeeds rs;
     const std::string* one = &seq;
     idx.seed_reads(&one, 1, &rs, projection);

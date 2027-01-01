@@ -273,7 +273,8 @@ static inline uint64_t stream_merge_accumulator(
     uint32_t expected_n_txs,
     Sha256* hasher,
     bool has_genic_q8 = false,
-    bool is_genic_log2 = false
+    bool is_genic_log2 = false,
+    SideShard::Words* words = nullptr
 ) {
     for (int b = 0; b < 4; ++b) dst.umi_base_cnt[b] += rd_pod<uint64_t>(fp, path, hasher);
     dst.umi_len_sum += rd_pod<uint64_t>(fp, path, hasher);
@@ -396,6 +397,7 @@ static inline uint64_t stream_merge_accumulator(
                 uint32_t dsh = dst.shard_for(rec.cb_pk);
                 dst.cb_counts_sh[dsh][rec.cb_pk]++;
                 dst.shard_bufs[dsh].push_back(rec);
+                if (dst.with_side) dst.side[dsh].push(words ? words->next() : SideWord::NONE);
                 dst.total_recs++;
                 if (!dst.spilled && dst.total_recs >= dst.spill_threshold) dst.trigger_spill();
                 else if (dst.spilled && dst.shard_bufs[dsh].size() >= 8192) dst.flush_shard_to_disk(dsh);
@@ -486,7 +488,8 @@ static inline void write_vernier_shard(
     const ShardHeaderMeta& meta,
     MolAccumulator& mol_acc,
     MolAccumulator* internal_acc = nullptr,
-    MolAccumulator* full_iso_acc = nullptr
+    MolAccumulator* full_iso_acc = nullptr,
+    std::string* payload_sha_out = nullptr
 ) {
     std::string tmp_path = path + ".tmp." + std::to_string(getpid());
     FILE* fp = std::fopen(tmp_path.c_str(), "wb");
@@ -504,6 +507,7 @@ static inline void write_vernier_shard(
             }
         }
         std::string payload_sha = full_hasher.hex_digest();
+        if (payload_sha_out) *payload_sha_out = payload_sha;
         detail::wr_exact(fp, payload_sha.data(), 64, tmp_path);
         detail::wr_pod(fp, VERNIER_SHARD_TRAILER, tmp_path);
         detail::wr_pod(fp, tot_recs, tmp_path);
@@ -522,6 +526,43 @@ static inline void write_vernier_shard(
     }
 }
 
+// The sidecar shard of a lane, written right after its .vsh and bound to it by the checksum in there.
+static inline void write_sidecar_shard(const std::string& path, const std::string& index_sha256, const std::string& vsh_sha256, SideStore& store, MolAccumulator& mol_acc, MolAccumulator* internal_acc) {
+    const std::string tmp = path + ".tmp." + std::to_string(getpid());
+    try {
+        SideShard::Out f(tmp);
+        f.raw(SideShard::MAGIC, sizeof(SideShard::MAGIC));
+        f.text(index_sha256); f.text(vsh_sha256);
+        f.pod(store.first_bin.back());
+        f.pod(uint64_t(store.chains.size()));
+        store.chains.each([&](uint32_t id, const JunctionChains::Key& k) { f.pod(id); f.array(k); });
+        f.pod(uint32_t(internal_acc ? 2 : 1));
+        for (MolAccumulator* acc : {&mol_acc, internal_acc}) if (acc) {
+            uint64_t n = 0;
+            for (const auto& c : acc->side) n += c.size();
+            f.pod(n);
+            for (auto& c : acc->side) { const auto w = c.take(true); f.raw(w.data(), w.size() * sizeof(uint64_t)); }
+        }
+        for (const auto* pool : {&store.cb_pool, &store.umi_pool}) { f.pod(uint64_t(pool->size())); for (const auto& s : *pool) f.text(s); }
+        for (auto& c : store.outside) f.array(c.take(true));
+        f.end();
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) throw std::runtime_error("Failed moving completed sidecar shard into place: " + path);
+    } catch (...) { std::remove(tmp.c_str()); throw; }
+}
+
+// A lane's layout without `segments`: which files of an archive hold its reads (an index read before them shifts their numbers)
+// is a fact about the archive. What was read from them is in the other fields.
+static inline std::string layout_across_lanes(std::string s) {
+    const std::string key = "\"segments\":\"";
+    const size_t at = s.find(key);
+    if (at == std::string::npos) return s;
+    const size_t close = s.find('"', at + key.size());        // the text is digits, ':', ',' and '|'
+    if (close == std::string::npos) return s;
+    size_t from = at, to = close + 1;
+    if (to < s.size() && s[to] == ',') ++to; else if (from > 0 && s[from - 1] == ',') --from;
+    return s.erase(from, to - from);
+}
+
 static inline ShardHeaderMeta read_and_merge_vernier_shards(
     const std::vector<std::string>& paths,
     const std::string& expected_index_sha256,
@@ -529,7 +570,8 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
     uint32_t expected_n_txs,
     MolAccumulator& mol_acc,
     MolAccumulator& internal_acc,
-    MolAccumulator& full_iso_acc
+    MolAccumulator& full_iso_acc,
+    SideStore* side = nullptr                                // with a sidecar: every lane must have its .vsc beside it
 ) {
     if (paths.empty()) throw std::runtime_error("vernier merge requires at least one shard file");
 
@@ -567,7 +609,7 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
         if (m.index_sha256 != ref.index_sha256) {
             throw std::runtime_error("Shard index SHA-256 mismatch between '" + entries[0].path + "' and '" + entries[i].path + "'");
         }
-        if (m.layout_json != ref.layout_json) {
+        if (m.layout_json != ref.layout_json && layout_across_lanes(m.layout_json) != layout_across_lanes(ref.layout_json)) {
             throw std::runtime_error(
                 "Shard chemistry layout mismatch between '" + entries[0].path + "' (" + ref.layout_json +
                 ") and '" + entries[i].path + "' (" + m.layout_json + "). Use --layout-from <probe.json> across shards."
@@ -651,15 +693,44 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
         if (!fg.fp) throw std::runtime_error("Cannot reopen VERNIER shard: " + ent.path);
         Sha256 full_hasher;
         (void)detail::read_shard_header(fg.fp, ent.path, &full_hasher);
+        std::unique_ptr<SideShard::In> beside;
+        std::unique_ptr<SideShard::Words> words;
+        std::vector<uint32_t> chain_to{0U};
+        std::string vsh_sha;
+        if (side) {
+            const std::string p = SideShard::path_beside(ent.path);
+            beside = std::make_unique<SideShard::In>(p);
+            auto& f = *beside;
+            char magic[8] = {0};
+            f.raw(magic, 8);
+            if (std::memcmp(magic, SideShard::MAGIC, 8) != 0) f.bad("not a .vsc file");
+            if (f.text() != ent.meta.index_sha256) f.bad("made with another index");
+            vsh_sha = f.text();
+            if (f.pod<uint64_t>() != side->first_bin.back()) f.bad("another genome");
+            const uint64_t n = f.pod<uint64_t>();
+            JunctionChains::Key k;
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint32_t id = f.pod<uint32_t>();
+                f.array(k);
+                if (id == 0U || id > SideWord::MAX_CHAIN || id > (n + 1U) * JunctionChains::STRIPES || k.size() < 3 || k.size() % 2 == 0 || (k[0] >> 2) + 1U >= side->first_bin.size()) f.bad("junction chain");
+                if (id >= chain_to.size()) chain_to.resize(size_t(id) + 1U, 0U);
+                chain_to[id] = side->chains.put(k);
+            }
+            if (f.pod<uint32_t>() != ((ent.meta.flags & SHARD_FLAG_IS_SS3) ? 2U : 1U)) f.bad("parts");
+            words = std::make_unique<SideShard::Words>(f, chain_to);
+        }
         const bool has_gq8 = (ent.meta.flags & SHARD_FLAG_HAS_GENIC_Q8) != 0;
         const bool is_log2 = (ent.meta.flags & SHARD_FLAG_HAS_GENIC_LOG2) != 0;
         uint64_t tot_read = detail::stream_merge_accumulator(
-            fg.fp, mol_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2
+            fg.fp, mol_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2, words.get()
         );
+        if (words) words->end();
         if (ent.meta.flags & SHARD_FLAG_IS_SS3) {
+            if (side) words = std::make_unique<SideShard::Words>(*beside, chain_to);
             tot_read += detail::stream_merge_accumulator(
-                fg.fp, internal_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2
+                fg.fp, internal_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2, words.get()
             );
+            if (words) words->end();
             if (ent.meta.flags & SHARD_FLAG_COMPUTE_ISOFORMS) {
                 tot_read += detail::stream_merge_accumulator(
                     fg.fp, full_iso_acc, ent.path, expected_n_genes, expected_n_txs, &full_hasher, has_gq8, is_log2
@@ -679,6 +750,26 @@ static inline ShardHeaderMeta read_and_merge_vernier_shards(
         }
         if (std::fgetc(fg.fp) != EOF) {
             throw std::runtime_error("Corrupt VERNIER shard (unexpected trailing bytes after trailer) in: " + ent.path);
+        }
+        if (side) {
+            auto& f = *beside;
+            if (vsh_sha != computed_sha) f.bad("it belongs to another .vsh");
+            std::vector<uint64_t> to[2];
+            for (int umi = 0; umi < 2; ++umi) for (uint64_t n = f.pod<uint64_t>(), i = 0; i < n; ++i)
+                to[umi].push_back(umi ? SideStore::pooled(f.text(), side->umi_pool, side->umi_at) : SideStore::pooled(f.text(), side->cb_pool, side->cb_at));
+            std::vector<OutsideRec> recs;
+            const uint64_t bins = side->first_bin.back();
+            for (uint32_t s = 0; s < SideStore::SHARDS; ++s) {
+                f.array(recs);
+                for (OutsideRec r : recs) {
+                    const uint64_t cb = r.cb_pk & ~(1ULL << 63), umi = r.umi_pk & ~(1ULL << 63);
+                    if (((r.cb_pk >> 63) && cb >= to[0].size()) || ((r.umi_pk >> 63) && umi >= to[1].size()) || SideWord::bin(r.word) >= bins) f.bad("read outside of genes");
+                    if (r.cb_pk >> 63) r.cb_pk = to[0][size_t(cb)];
+                    if (r.umi_pk >> 63) r.umi_pk = to[1][size_t(umi)];
+                    side->add_outside(s, r);
+                }
+            }
+            f.end();
         }
 
         combined.total_reads += ent.meta.total_reads;

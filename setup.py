@@ -60,7 +60,7 @@ def _make_extensions() -> list[Extension]:
     else:
         # Portable Linux x86_64 / aarch64 OpenMP build (no -march=native; auditwheel bundles libgomp)
         compile_args = ["-O3", "-std=c++20", "-ffp-contract=off", "-fPIC", "-fopenmp"]
-        link_args = ["-fopenmp"]
+        link_args = ["-fopenmp", "-Wl,-s"]  # no symbol table, as no debugger reads these wheels
     return [
         Extension(
             name="vernier._native.libvernier",
@@ -71,6 +71,7 @@ def _make_extensions() -> list[Extension]:
                 "src/vernier/_native/vernier_centre.hpp",
                 "src/vernier/_native/vernier_reachable.hpp",
                 "src/vernier/_native/vernier_index_stream.hpp",
+                "src/vernier/_native/vernier_direct_v4.hpp",
                 "src/vernier/_native/vernier_projection.hpp",
                 "src/vernier/_native/vernier_assembly.hpp",
         "src/vernier/_native/vernier_team.hpp",
@@ -79,6 +80,7 @@ def _make_extensions() -> list[Extension]:
                 "src/vernier/_native/vernier_incidence.hpp",
             "src/vernier/_native/vernier_cells.hpp",
             "src/vernier/_native/vernier_quant.hpp",
+                "src/vernier/_native/vernier_sidecar.hpp",
                 "src/vernier/_native/vernier_sra.hpp",
                 "src/vernier/_native/vernier_shard.hpp",
                 "src/vernier/_native/vernier_sam.hpp",
