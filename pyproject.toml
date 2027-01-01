@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vernier-sc"
-version = "1.0.2"
+version = "1.0.3"
 description = "Universal zero-tuning-knob single-cell read mapper and quantifier: zero-flag blind chemistry detection, compact low-RAM whole-genome splice-aware short- and long-read alignment, whitelist-free barcode correction, coupled per-cell EM quantification, and direct Meniscus handoff."
 readme = "README.md"
 license = "MIT"
@@ -41,6 +41,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["torch>=2.1"]
+sidecar = ["zstandard>=0.22"]
 meniscus = ["meniscus-sc>=0.2.0"]
 dev = ["pytest>=7.4", "meniscus-sc>=0.2.0"]
 

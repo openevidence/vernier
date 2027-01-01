@@ -142,7 +142,7 @@ def _download(url: str, dst: Path, retries: int = 4) -> Path:
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "vernier-reproduce/1.0.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "vernier-reproduce/1.0.3"})
             with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out_f:
                 shutil.copyfileobj(resp, out_f, length=1 << 20)
             tmp.replace(dst)

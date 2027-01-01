@@ -2,6 +2,34 @@
 
 All notable changes to VERNIER are documented in this file.
 
+## [1.0.3] - 2026-12-31
+
+### Fixes
+- **UMI read too long in some 10x libraries.** Where read 1 goes on past the UMI into the kit's constant bases or a weak poly(T), these could be read as part of the UMI. In SRR20277909 and SRR20277910 (10x 5′ v2, read 1 of 150 bases), 1.0.2 read a UMI of 22 bases; it has 10. **Remap a library if `umi_span` is longer than the kit's UMI.**
+- **Ensembl GFF3 files gave every gene twice**, as `WBGene...` and as `gene:WBGene...`, and counts were split between the two. Some gene names were taken from words in the description. The GFF3 and the GTF of *C. elegans* release 113 now give the same 46,926 genes, names and exons. **Rebuild indexes made from an Ensembl GFF3.** GTF files and NCBI GFF3 files are read as before.
+
+### Cell calling
+- **Matrices without empty droplets.** Barcodes that all share one expression profile are no longer called: 0 of 640 simulated sets have a call, against 479 with 1.0.2. Barcodes are called when they differ from one another, which is learned from half of their molecules and tested on the other half.
+- **Shallow libraries.** More real cells are found when a library has few reads: 11,665 instead of 211 in the mouse pancreas E15.5 library cut to 10 million reads, and 11,029 instead of 0 when that is thinned to a third.
+- Calls are unchanged in the seven benchmark libraries at full depth. In 23 further libraries they change in five, all upwards: from 1 to 25,284 in SRR37004333, from 2,734 to 3,845 in DRR1097400, from 2 to 38 in SRR37846301, and in the two named below.
+
+### Index
+- **An index opens in 0.4 s instead of 6 to 7 s and needs no scratch files.** The whole file is checked before the first read is mapped, and a damaged file is refused. Older indexes still load.
+- **Genomes above 4.3 Gb** are supported.
+
+### New
+- `--save-sidecar` keeps what a count matrix leaves out: splice junctions and 3′ ends by cell, counts from reads that name one gene alone, and molecules outside of genes. Read it with `vernier.read_sidecar`.
+
+### What got worse
+- **Slightly slower and more memory.** 787 s instead of 773 s for the seven benchmark libraries on 16 threads, as mapping with the new index takes longer than loading saves; level at 10 million reads. Peak memory is 8 to 15% higher (2.5 GiB at most), and index files are 18% larger.
+- **Small sets of very similar cells may not be called** when the matrix has no empty droplets. Of sets drawn from purified cell types, sets of 24 Jurkat cells, 24 293T cells, and 24 or 96 NK cells with many molecules were called by 1.0.2 and are not now. Over all 300 sets, 76% of the cells are called instead of 57%.
+- **Some shallow libraries may now have too many calls.** SRR38044268 goes from 63 to 35,631 called barcodes, although the study aimed for at most 10,000 cells, and SRR21518636 goes from 455 to 9,298; many of the new calls do not differ clearly from ambient RNA.
+
+### Known limits
+- Insertions and deletions beside a splice site are often missed: 8 of 54 simulated ones of up to 60 bases were found.
+- A poly(A) tail is sometimes spliced to an A-rich stretch behind the gene.
+- In the B-cell Multiome library cut to 10 million reads and thinned to a third, no cells are called.
+
 ## [1.0.2] - 2026-12-31
 
 This release follows 1.0.0 on PyPI and contains everything listed under 1.0.1, which was not published on its own.

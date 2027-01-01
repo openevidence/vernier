@@ -1,5 +1,10 @@
 #pragma once
+#include <cstdint>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <memory>
@@ -36,6 +41,7 @@ static inline double omp_get_wtime() { return std::chrono::duration<double>(std:
 #endif
 
 #include "vernier_cells.hpp"
+#include "vernier_sidecar.hpp"
 
 namespace vernier {
 
@@ -330,6 +336,8 @@ struct MolAccumulator {
     uint64_t total_recs = 0;
     uint64_t spill_threshold = 4000000ULL; // 4M records (~128 MB); overridable via VERNIER_SPILL_RECORDS
     std::string spill_prefix;
+    bool with_side = false;                                 // a sidecar is wanted: every record has its word, at the same place
+    SideColumn<uint64_t> side[N_SHARDS];
 
     MolAccumulator() {
         if (const char* env = std::getenv("VERNIER_SPILL_RECORDS")) {
@@ -494,6 +502,7 @@ struct MolAccumulator {
     }
 
     void flush_shard_to_disk(uint32_t sh) {
+        if (with_side) side[sh].flush(spill_prefix + "_w" + std::to_string(sh) + ".bin");
         if (!shard_fps[sh]) {
             shard_paths[sh] = spill_prefix + "_s" + std::to_string(sh) + ".bin";
             shard_fps[sh] = std::fopen(shard_paths[sh].c_str(), "wb");
@@ -515,6 +524,7 @@ struct MolAccumulator {
             flush_shard_to_disk(sh);
             shard_bufs[sh].shrink_to_fit();
             shard_bufs[sh].reserve(4096);
+            side[sh].release();
         }
     }
 
@@ -537,7 +547,8 @@ struct MolAccumulator {
              const std::vector<uint8_t>* gene_masks = nullptr,
              const std::vector<uint8_t>* gene_weights = nullptr,
              uint16_t evidence = SourceTest::Evidence{}.bits(),
-             uint8_t genic_q8 = 255) {
+             uint8_t genic_q8 = 255,
+             uint64_t side_word = SideWord::NONE) {
         if (genes.empty() || genic_q8 == 0) return;
         uint64_t cb_pk = encode_cb(cb);
         uint64_t umi_pk = encode_umi(umi);
@@ -561,6 +572,7 @@ struct MolAccumulator {
         }
         uint32_t sh = shard_for(cb_pk);
         shard_bufs[sh].push_back({cb_pk, umi_pk, gid, tid, PackedRec::with(status, evidence), pep});
+        if (with_side) side[sh].push(side_word);
         total_recs++;
         if (!spilled && total_recs >= spill_threshold) trigger_spill();
         else if (spilled && shard_bufs[sh].size() >= 8192) flush_shard_to_disk(sh);
@@ -1176,7 +1188,8 @@ static inline QuantResult run_native_quantification(
     LinkedLayout* linked = nullptr,
     bool which_are_cells = true,
     const GenicPriorContext* genic_ctx = nullptr,
-    SamCorrectionMaps* sam_maps = nullptr
+    SamCorrectionMaps* sam_maps = nullptr,
+    SideSink* sidecar = nullptr                              // filled from the words beside the records; the matrix does not depend on it
 ) {
     (void)nt;
     double t0 = omp_get_wtime();
@@ -1188,6 +1201,7 @@ static inline QuantResult run_native_quantification(
     qr.used_disk_spill = acc.spilled;
     qr.X_tot.n_cols = qr.X_spl.n_cols = qr.X_uns.n_cols = qr.X_amb.n_cols = n_genes;
     if (compute_isoforms) qr.X_iso.n_cols = n_txs;
+    if (sidecar) sidecar->has_umi = acc.umi_n_obs > 0;
     if (acc.total_recs == 0) return qr;
 
     // 1. Inspect barcode & UMI length heterogeneity (only build indel deletion maps if variable-length exists!)
@@ -1483,7 +1497,45 @@ static inline QuantResult run_native_quantification(
                 }
 
                 if (child_mol_set.size() > 0) {
-                    acc.for_each_raw_shard(nt, [&](uint32_t, const PackedRec* p, size_t n) {
+                    auto finalize_parent = [&](size_t i) {
+                        auto& mv = parent_mols[i];
+                        std::sort(mv.begin(), mv.end());
+                        mv.erase(std::unique(mv.begin(), mv.end()), mv.end());
+                        mv.shrink_to_fit();
+                        auto& gu = parent_gumis[i];
+                        std::sort(gu.begin(), gu.end());
+                        gu.erase(std::unique(gu.begin(), gu.end()), gu.end());
+                        auto& gc = parent_gcnt[i];
+                        for (size_t j = 0; j < gu.size(); ) {
+                            size_t k = j + 1;
+                            while (k < gu.size() && gu[k].first == gu[j].first) ++k;
+                            gc[gu[j].first] = static_cast<uint32_t>(k - j);
+                            j = k;
+                        }
+                        std::vector<std::pair<uint32_t, uint64_t>>().swap(gu);
+                        auto& am = parent_all_mh[i];
+                        std::sort(am.begin(), am.end());
+                        parent_tot_mols[i] = static_cast<uint64_t>(std::unique(am.begin(), am.end()) - am.begin());
+                        std::vector<uint64_t>().swap(am);
+                    };
+
+                    std::array<std::vector<size_t>, MolAccumulator::N_SHARDS> parents_by_sh;
+                    if (!use_partner_lock) {
+                        for (size_t ci = 0; ci < children.size(); ++ci) {
+                            for (uint64_t ppk : children[ci].cands) {
+                                if (const uint64_t* pi = parent_id.find(ppk)) {
+                                    parents_by_sh[acc.shard_for(ppk)].push_back(static_cast<size_t>(*pi));
+                                }
+                            }
+                        }
+                        for (auto& vec : parents_by_sh) {
+                            std::sort(vec.begin(), vec.end());
+                            vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+                        }
+                    }
+
+                    const int sh_nt = use_partner_lock ? std::max(1, nt) : std::max(1, std::min(nt, 4));
+                    acc.for_each_raw_shard(sh_nt, [&](uint32_t, const PackedRec* p, size_t n) {
                         for (const PackedRec* e = p + n; p != e; ++p) {
                             const PackedRec& rec = *p;
                             const uint64_t* pto = use_partner_lock ? partner_map.find(rec.cb_pk) : nullptr;
@@ -1506,28 +1558,20 @@ static inline QuantResult run_native_quantification(
                                 if (in_g) parent_gumis[pidx].push_back({lg, rec.umi_pk});
                             }
                         }
-                    });
-                    #pragma omp parallel for num_threads(std::max(1, nt)) schedule(dynamic, 64)
-                    for (size_t i = 0; i < parent_mols.size(); ++i) {
-                        auto& mv = parent_mols[i];
-                        std::sort(mv.begin(), mv.end());
-                        mv.erase(std::unique(mv.begin(), mv.end()), mv.end());
-                        auto& gu = parent_gumis[i];
-                        std::sort(gu.begin(), gu.end());
-                        gu.erase(std::unique(gu.begin(), gu.end()), gu.end());
-                        auto& gc = parent_gcnt[i];
-                        for (size_t j = 0; j < gu.size(); ) {
-                            size_t k = j + 1;
-                            while (k < gu.size() && gu[k].first == gu[j].first) ++k;
-                            gc[gu[j].first] = static_cast<uint32_t>(k - j);
-                            j = k;
+                    }, [&](uint32_t sh) {
+                        if (!use_partner_lock) {
+                            for (size_t pidx : parents_by_sh[sh]) finalize_parent(pidx);
                         }
-                        gu.clear(); gu.shrink_to_fit();
-                        auto& am = parent_all_mh[i];
-                        std::sort(am.begin(), am.end());
-                        parent_tot_mols[i] = static_cast<uint64_t>(std::unique(am.begin(), am.end()) - am.begin());
-                        am.clear(); am.shrink_to_fit();
+                    });
+                    if (use_partner_lock) {
+                        #pragma omp parallel for num_threads(std::max(1, nt)) schedule(dynamic, 64)
+                        for (size_t i = 0; i < parent_mols.size(); ++i) finalize_parent(i);
                     }
+                    std::vector<std::vector<std::pair<uint32_t, uint64_t>>>().swap(parent_gumis);
+                    std::vector<std::vector<uint64_t>>().swap(parent_all_mh);
+#if defined(__GLIBC__)
+                    malloc_trim(0);
+#endif
                 }
             }
             const double m_space = std::max(16.0, m_eff);
@@ -1722,6 +1766,8 @@ static inline QuantResult run_native_quantification(
             if (const uint64_t* to = remap.find(rec.cb_pk)) rec.cb_pk = *to;
         };
         std::vector<std::vector<PackedRec>> moved(size_t(NS) * NS);   // [destination * NS + source]
+        std::vector<std::vector<uint64_t>> moved_side(sidecar ? size_t(NS) * NS : 0);   // their places in the source; later their words
+        std::vector<uint64_t> scanned(sidecar ? NS : 0, 0);
         // Fuse barcode migration and allele-evidence histogram into one raw-shard scan.
         std::vector<uint32_t> lead(acc.gene_eq_pool.size());
         std::vector<uint8_t> single(lead.size());
@@ -1749,7 +1795,9 @@ static inline QuantResult run_native_quantification(
                     auto& target = moved[size_t(dst) * NS + sh];
                     target.push_back(rec);
                     correct(target.back());
+                    if (sidecar) moved_side[size_t(dst) * NS + sh].push_back(scanned[sh] + i);
                 }
+                if (sidecar) scanned[sh] += n;
                 for (const auto& [k, c] : mine) {
                     const size_t stripe = (k >> 16) % part.size();
                     std::lock_guard<std::mutex> lock(hold[stripe]);
@@ -1763,12 +1811,28 @@ static inline QuantResult run_native_quantification(
             std::sort(seen.begin(), seen.end(), [](const auto& a, const auto& b) { return std::tie(a.gene, a.evidence) < std::tie(b.gene, b.evidence); });
             allele = SourceTest::learn_alleles(seen, n_genes);
         }
+        if (sidecar && remap.size() > 0) {
+            std::exception_ptr err = nullptr;
+            #pragma omp parallel for num_threads(std::max(1, nt)) schedule(dynamic, 1)
+            for (uint32_t s = 0; s < NS; ++s) try {
+                bool any = false;
+                for (uint32_t d = 0; d < NS && !any; ++d) any = !moved_side[size_t(d) * NS + s].empty();
+                if (!any) continue;
+                const std::vector<uint64_t> words = acc.side[s].take(false);
+                for (uint32_t d = 0; d < NS; ++d) for (uint64_t& at : moved_side[size_t(d) * NS + s]) at = words.at(size_t(at));
+            } catch (...) {
+                #pragma omp critical(vernier_side_err)
+                { if (!err) err = std::current_exception(); }
+            }
+            if (err) std::rethrow_exception(err);
+        }
         // Free global maps before bucket-by-bucket quantification to keep RAM minimal!
         std::unordered_map<uint64_t, uint64_t>().swap(acc.cb_counts);
 
         // One shard, ready to be quantified: its records, and for every barcode (sorted by name) the records it owns.
         struct ShardCells {
             std::vector<PackedRec> recs;
+            std::vector<uint64_t> side;                                // with a sidecar: the word of each record
             std::vector<std::pair<std::string, uint32_t>> names;       // barcode, group
             std::vector<size_t> start, idx;                            // group g owns idx[start[g] .. start[g + 1])
             std::exception_ptr err = nullptr;
@@ -1777,27 +1841,39 @@ static inline QuantResult run_native_quantification(
         std::atomic<uint64_t> unlike_cells{0};
 
         auto load_shard = [&](uint32_t d, ShardCells& sc) {
-            sc.recs.clear(); sc.names.clear(); sc.start.clear(); sc.idx.clear(); sc.err = nullptr;
+            sc.recs.clear(); sc.side.clear(); sc.names.clear(); sc.start.clear(); sc.idx.clear(); sc.err = nullptr;
             try {
                 std::vector<PackedRec> own;
                 if (acc.spilled) {
                     acc.read_raw_shard(d, own);
                     if (!acc.shard_paths[d].empty()) { std::remove(acc.shard_paths[d].c_str()); acc.shard_paths[d].clear(); }
                 } else own.swap(acc.shard_bufs[d]);
+                std::vector<uint64_t> own_side;
+                if (sidecar) {
+                    own_side = acc.side[d].take(true);
+                    if (own_side.size() != own.size()) throw std::runtime_error("Internal error: sidecar words and records differ in number");
+                }
                 size_t w = 0;
                 if (remap.size() > 0 || shifted_base.size() > 0) {
                     for (size_t i = 0; i < own.size(); ++i) {
                         PackedRec rec = own[i];
                         correct(rec);
                         if (acc.shard_for(rec.cb_pk) != d) continue;
+                        if (sidecar) own_side[w] = own_side[i];
                         own[w++] = rec;
                     }
                     own.resize(w);
+                    if (sidecar) own_side.resize(w);
                 }
                 size_t n_in = 0;
                 for (uint32_t s = 0; s < NS; ++s) n_in += moved[size_t(d) * NS + s].size();
-                if (n_in == 0) sc.recs.swap(own);
+                if (n_in == 0) { sc.recs.swap(own); sc.side.swap(own_side); }
                 else {
+                    if (sidecar) for (uint32_t s = 0; s < NS; ++s) {
+                        auto& part = (s == d) ? own_side : moved_side[size_t(d) * NS + s];
+                        sc.side.insert(sc.side.end(), part.begin(), part.end());
+                        std::vector<uint64_t>().swap(part);
+                    }
                     sc.recs.reserve(own.size() + n_in);
                     for (uint32_t s = 0; s < NS; ++s) {
                         auto& part = (s == d) ? own : moved[size_t(d) * NS + s];
@@ -2044,6 +2120,7 @@ static inline QuantResult run_native_quantification(
             const std::vector<PackedRec>& b_recs = cur_sh.recs;
             const auto& shard_cbs = cur_sh.names;
             std::vector<CellOut> sh_outs(shard_cbs.size());
+            std::vector<SideCell> sh_side(sidecar ? shard_cbs.size() : 0);
             std::vector<size_t> cell_order(shard_cbs.size());
             std::iota(cell_order.begin(), cell_order.end(), size_t(0));
             auto cell_count = [&](size_t i) {
@@ -2108,6 +2185,7 @@ static inline QuantResult run_native_quantification(
                         if (gv.size() > 1 && !meta.weights.empty()) mk.weights = meta.weights;
                         const double gw = eq_genic_w[rec.g_eq_id];
                         if (gw > 0.0) {
+                            if (sidecar) sidecar->molecule(sh_side[ci], std::array<size_t, 1>{ri}, cur_sh.side.data(), gv.size() == 1 ? gv[0] : UINT32_MAX, [&](size_t) { return mk.layers[0] == 1; });
                             eq_tot[std::move(mk)] += gw;
                             if (compute_isoforms && rec.t_eq_id != UINT32_MAX) eq_tx[acc.tx_eq_pool[rec.t_eq_id]] += gw;
                         }
@@ -2304,6 +2382,10 @@ static inline QuantResult run_native_quantification(
                         }
                         const double mol_w = all_full_genic ? 1.0 : (gw_sum / double(std::max<size_t>(1, m.rec_ids.size())));
                         if (mol_w <= 0.0) continue;
+                        if (sidecar) sidecar->molecule(sh_side[ci], m.rec_ids, cur_sh.side.data(), m.g_union.size() == 1 ? m.g_union[0] : UINT32_MAX, [&](size_t ri) {
+                            const auto& mv = acc.gene_eq_meta[b_recs[ri].g_eq_id].masks;
+                            return mv.empty() ? b_recs[ri].status() == 1U : (mv.front() & 2U) != 0;
+                        });
                         if (!compute_isoforms && m.g_union.size() == 1) {
                             const auto gene = m.g_union[0];
                             uint8_t mask = 0;
@@ -2524,6 +2606,11 @@ static inline QuantResult run_native_quantification(
                         uint8_t ly = mk.layers.empty() ? 2 : mk.layers[0];
                         if (ly == 0) g_spl[g] += c; else if (ly == 1) g_uns[g] += c; else g_amb[g] += c;
                         if (which_are_cells) co.sure.push_back({3 * g + ly, static_cast<float>(c)});
+                        if (sidecar) {                         // classes come sorted: those of one gene follow each other
+                            auto& u = sh_side[ci].unique;
+                            if (u.empty() || u.back().first != g) u.push_back({g, 0.0f});
+                            u.back().second += static_cast<float>(c);
+                        }
                         continue;
                     }
                     double s = 0.0;
@@ -2560,6 +2647,7 @@ static inline QuantResult run_native_quantification(
                         }
                     }
                 }
+                if (sidecar) sh_side[ci].seal();
                 g_tot.clear(); g_tot.reserve(g_tot_map.size());
                 for (const auto& [g, v] : g_tot_map) if (v > 1e-12) g_tot.push_back({g, v});
 
@@ -2590,6 +2678,7 @@ static inline QuantResult run_native_quantification(
                 co.uns_frac = static_cast<float>(uns_u / std::max(1.0, tot_u));
             }
 
+            if (sidecar) for (size_t ci = 0; ci < sh_outs.size(); ++ci) if (sh_outs[ci].n_reads != 0) sidecar->add_cell(sh_side[ci]);
             sh_outs.erase(std::remove_if(sh_outs.begin(), sh_outs.end(),
                 [](const CellOut& cell) { return cell.n_reads == 0; }), sh_outs.end());
             const size_t n_sh_cells = sh_outs.size();
@@ -2691,10 +2780,15 @@ static inline QuantResult run_native_quantification(
                 for (CSRMatrix* X : {&qr.X_tot, &qr.X_spl, &qr.X_uns, &qr.X_amb}) drop_rows(*X);
                 if (which_are_cells) drop_rows(X_sure);
                 if (compute_isoforms) drop_rows(qr.X_iso);
+                if (sidecar) sidecar->drop_cells(out);
                 if (sam_maps) for (size_t ci = 0; ci < n_all; ++ci) if (out[ci]) sam_maps->valid_cbs.erase(qr.obs_names[ci]);
                 const auto drop = [&](auto& v) { size_t w = 0; for (size_t ci = 0; ci < n_all; ++ci) if (!out[ci]) { if (w != ci) v[w] = std::move(v[ci]); ++w; } v.resize(w); };
                 drop(qr.obs_names); drop(qr.obs_reads); drop(qr.obs_umis); drop(qr.obs_genes); drop(qr.obs_pep);
             }
+        }
+        if (sidecar) {                                       // reads outside of genes are corrected the same way
+            for (size_t i = 0; i < remap.used.size(); ++i) if (remap.used[i]) sidecar->moved.push_back({remap.t[i].key, remap.t[i].val});
+            for (size_t i = 0; i < shifted_base.used.size(); ++i) if (shifted_base.used[i]) sidecar->shifted.push_back({shifted_base.t[i].key, shifted_base.t[i].val});
         }
     }
 
@@ -2790,6 +2884,7 @@ static inline QuantResult run_native_quantification(
         qr.obs_p_cell = std::move(calls.p_cell);
         qr.n_cells_called = calls.called;
     }
+    X_sure.clear_and_free();
     qr.obs_is_cell.resize(n_cells);
     for (size_t i = 0; i < n_cells; ++i) qr.obs_is_cell[i] = (qr.obs_p_cell[i] >= 0.5f) ? 1 : 0;
     if (sam_maps && !sam_maps->umi_remap.empty()) {

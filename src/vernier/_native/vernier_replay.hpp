@@ -44,6 +44,7 @@ private:
     static constexpr unsigned status_shift = 3;
     const size_t count;
     std::unique_ptr<Slot[]> slots;
+    std::unique_ptr<uint64_t[]> words;                // with a sidecar: what the alignment adds to it, under the slot's flag
 public:
     static constexpr size_t max_genes = (sizeof(Payload) - header) / gene_bytes;
     struct Result {
@@ -53,7 +54,7 @@ public:
         uint8_t mask[max_genes]{}, weight[max_genes]{};
         uint16_t evidence = SourceTest::Evidence{}.bits();
     };
-    explicit ReadCache(size_t n) : count(n), slots(n ? new Slot[n] : nullptr) {}
+    explicit ReadCache(size_t n, bool with_words = false) : count(n), slots(n ? new Slot[n] : nullptr), words(n && with_words ? new uint64_t[n]{} : nullptr) {}
     bool on() const { return count > 0; }
     size_t prefetch(size_t hint) const {
         const size_t i = hint < count ? hint : hint % count;
@@ -61,10 +62,11 @@ public:
         return i;
     }
     bool get(size_t i, const std::string& seq, int8_t strand, const char* qual,
-             const SourceTest& test, Result& out) const {
+             const SourceTest& test, Result& out, uint64_t* word = nullptr) const {
         Slot& slot = slots[i];
         if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
         const auto buf = slot.data;
+        if (words && word) *word = words[i];
         slot.busy.clear(std::memory_order_release);
         if (!buf[0] || buf[0] != seq.size() || buf[1] != uint8_t(strand)) return false;
         const uint8_t flags = buf[2], genes = buf[3];
@@ -90,7 +92,7 @@ public:
         return true;
     }
     void put(size_t i, const std::string& seq, int8_t strand, bool has_qual,
-             const Result& r, const std::string* state) {
+             const Result& r, const std::string* state, uint64_t word = 0) {
         const size_t per_byte = state ? 2 : 4;
         const size_t offset = header + (state ? 0 : sizeof(r.evidence));
         const size_t prefix = offset + r.n_genes * gene_bytes;
@@ -118,6 +120,7 @@ public:
         Slot& slot = slots[i];
         if (slot.busy.test_and_set(std::memory_order_acquire)) return;
         slot.data = buf;
+        if (words) words[i] = word;
         slot.busy.clear(std::memory_order_release);
     }
 };

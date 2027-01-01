@@ -2242,15 +2242,35 @@ class Reader {
                         return std::min(dl, dr);
                     };
                     if (u.a == u.b || eff_gap(u, &before) > NEAR) continue;
-                    Ids t = twins;
-                    double so_far = 0, noise_then = 0;
+                    const auto cell_n = count(R.cell);
+                    Ids t = twins, cm(n, -1);
+                    for (size_t i = 0; i < n; ++i)
+                        if (R.cell[i] >= 0 && cell_n[size_t(R.cell[i])] >= 2) cm[i] = R.cell[i];
+                    double so_far = 0, noise_then = 0, core_f[4] = {0, 0, 0, 0}, core_m = 0;
                     int q = 0;
                     std::vector<int> last;
                     const int len = u.b - u.a;
                     for (; len > 4 && q < len; ++q) {
                         const int j = before ? u.a + q : u.b - 1 - q;
                         if (!open(s, j)) continue;
+                        Flags seen_m(n, 0);
+                        double mc[4] = {0, 0, 0, 0}, mt = 0;
+                        for (size_t i = 0; i < n; ++i)
+                            if (cm[i] >= 0 && !seen_m[size_t(cm[i])]) {
+                                seen_m[size_t(cm[i])] = 1;
+                                const uint8_t x = seg(s).at(int64_t(i), j);
+                                if (x < 4) { mc[x] += 1; mt += 1; }
+                            }
                         if (last.size() > 3) {
+                            if (mt > 0 && core_m > 0) {
+                                double top_m = 0, kl = 0;
+                                for (int b = 0; b < 4; ++b) if (mc[b] > 0) {
+                                    const double pm = mc[b] / mt, pc = (core_f[b] + 1.0) / (core_m + 4.0);
+                                    top_m = std::max(top_m, pm);
+                                    kl += mc[b] * std::log(pm / pc);
+                                }
+                                if (top_m >= 0.5 && kl > cost) break;  // a linker or oligo base tells most cellular molecules
+                            }
                             last.erase(last.begin());
                             double noise;
                             const double go_on = copies(seg(s), j, t, last, &noise);
@@ -2258,13 +2278,16 @@ class Reader {
                                 break;  // too few to tell from chance: as long as it is free
                             so_far = go_on;
                             noise_then = noise;
+                        } else if (mt > 0) {
+                            for (int b = 0; b < 4; ++b) core_f[b] += mc[b];
+                            core_m += mt;
                         }
-                        Names name(n);
-                        for (size_t i = 0; i < n; ++i)
-                            if (t[i] >= 0) {
-                                const uint8_t x = seg(s).at(int64_t(i), j);
-                                t[i] = x > 3 ? -1 : name(pair_key(t[i], x));
-                            }
+                        Names name(n), cell_mol(n);
+                        for (size_t i = 0; i < n; ++i) {
+                            const uint8_t x = seg(s).at(int64_t(i), j);
+                            if (t[i] >= 0) t[i] = x > 3 ? -1 : name(pair_key(t[i], x));
+                            if (cm[i] >= 0) cm[i] = x > 3 ? -1 : cell_mol(pair_key(cm[i], x));
+                        }
                         last.push_back(j);
                     }
                     if (len > 4) {

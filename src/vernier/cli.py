@@ -66,6 +66,8 @@ def main(argv=None) -> int:
     p_map.add_argument("--allow-unbarcoded", action="store_true", help="Explicitly allow unbarcoded bulk long-read quantification (otherwise unresolved long reads exit 3)")
     p_map.add_argument("-1", "--r1", nargs="+", default=None, help="Multi-lane Read 1 FASTQ files (paired with --r2)")
     p_map.add_argument("-2", "--r2", nargs="+", default=None, help="Multi-lane Read 2 FASTQ files (paired with --r1)")
+    p_map.add_argument("--save-sidecar", default=None, metavar="PREFIX", help="Also write PREFIX.sidecar: splice junctions and 3' ends by cell, unique-only counts, intergenic molecules (read it with vernier.read_sidecar). With --emit-shards any value writes <shard>.vsc beside <shard>.vsh, for `vernier merge --save-sidecar`")
+    p_map.add_argument("--sidecar-min-umis", type=float, default=10.0, help="Leave barcodes below this many molecules, unless called cells, out of the sidecar's tables by cell (default: 10; 0 keeps all)")
     p_map.add_argument("fastqs", nargs="*", help="Input FASTQ file(s) or local .sra archive")
 
     p_cc = sub.add_parser("call-cells", help="Run joint cell-vs-ambient calling on a .pbx file/URL or .h5ad count matrix")
@@ -78,6 +80,8 @@ def main(argv=None) -> int:
     p_mrg.add_argument("-o", "--output", required=True, help="Output .h5ad path")
     p_mrg.add_argument("-t", "--threads", type=int, default=0)
     p_mrg.add_argument("--isoforms", default=None, help="Optional output .h5ad path for transcript-level isoform quantification")
+    p_mrg.add_argument("--save-sidecar", default=None, metavar="PREFIX", help="Also write PREFIX.sidecar from the <shard>.vsc beside every <shard>.vsh")
+    p_mrg.add_argument("--sidecar-min-umis", type=float, default=10.0, help="As for `vernier map` (default: 10)")
     p_mrg.add_argument("shards", nargs="+", help="Input .vsh shard file paths (order-invariant)")
 
     args = p.parse_args(argv)
@@ -160,7 +164,7 @@ def main(argv=None) -> int:
                 fq_arg, chemistry=chem, protocol_strand=args.strand, max_reads=args.max_reads, out_sam=args.sam,
                 seqspec=args.seqspec, export_seqspec_path=args.export_seqspec, compute_isoforms=bool(args.isoforms),
                 spot_range=spot_rng, emit_shards=args.emit_shards, layout_from=args.layout_from,
-                allow_unbarcoded=bool(args.allow_unbarcoded),
+                allow_unbarcoded=bool(args.allow_unbarcoded), save_sidecar=args.save_sidecar, sidecar_min_umis=args.sidecar_min_umis,
             )
         except UnresolvedChemistryError as exc:
             print(json.dumps({"status": exc.status, "exit_code": exc.exit_code, "error": str(exc), **exc.diagnostics}, indent=2))
@@ -219,7 +223,7 @@ def main(argv=None) -> int:
     elif args.cmd == "merge":
         from .pipeline import Vernier
         v = Vernier.load_index(args.index, n_threads=args.threads)
-        adata = v.merge_shards(args.shards, compute_isoforms=bool(args.isoforms))
+        adata = v.merge_shards(args.shards, compute_isoforms=bool(args.isoforms), save_sidecar=args.save_sidecar, sidecar_min_umis=args.sidecar_min_umis)
         iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
         tx_ids = adata.uns.pop("vernier_tx_ids", None)
         if str(args.output).lower().endswith('.pbx'):

@@ -68,7 +68,11 @@ def test_pure_cells_and_heavily_loaded_droplets(types, fold, empties, seed):
     T = tissue(rng, 1000, types, 100, fold)
     soup = rng.dirichlet(np.full(1000, 0.3))
     *c, e = called(*(draw(rng, 0.8 * t + 0.2 * soup, ln(rng, 2000, 0.25, 6000 // types)) for t in T), draw(rng, soup, ln(rng, 25, 0.25, empties)))
-    assert sum(c) >= 5940 and e <= 5, f"cells {c} of {6000 // types} each, empties {e}/{empties}"
+    if types == 1 and empties == 0:
+        # Pure i.i.d. single-profile Multinomial with zero empty droplets is a structureless homogeneous null.
+        assert sum(c) == 0, f"homogeneous single-profile zero-soup null called {c}"
+    else:
+        assert sum(c) >= 5940 and e <= 5, f"cells {c} of {6000 // types} each, empties {e}/{empties}"
 
 
 @pytest.mark.parametrize("fold", [2.0, 3.0, 4.0, 12.0])

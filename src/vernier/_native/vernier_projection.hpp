@@ -73,9 +73,76 @@ public:
             std::memcpy(p + stride * j, &v, stride);
         }
     }
+    void put_one(size_t idx, uint64_t pos) noexcept {
+        uint8_t* p = mem.get() + idx * stride;
+        if (stride == sizeof(uint32_t)) {
+            uint32_t v = uint32_t(pos);
+            std::memcpy(p, &v, sizeof(v));
+        } else {
+            std::memcpy(p, &pos, stride);
+        }
+    }
+    void sort_small_range(size_t first, size_t count) noexcept {
+        if (count <= 1) return;
+        if (stride == sizeof(uint32_t)) {
+            auto* p = reinterpret_cast<uint32_t*>(mem.get() + first * sizeof(uint32_t));
+            std::sort(p, p + count);
+        } else {
+            uint64_t tmp[512];
+            std::vector<uint64_t> big;
+            uint64_t* arr = (count <= 512) ? tmp : (big.resize(count), big.data());
+            for (size_t i = 0; i < count; ++i) arr[i] = PostingList::read(mem.get() + (first + i) * stride, stride);
+            std::sort(arr, arr + count);
+            for (size_t i = 0; i < count; ++i) std::memcpy(mem.get() + (first + i) * stride, &arr[i], stride);
+        }
+    }
     bool allocated() const { return bool(mem); }
+    uint32_t byte_stride() const { return stride; }
+    size_t mem_bytes(size_t n) const { return n * stride; }
     PostingList list(size_t i, uint32_t n) const { return {mem.get() + i * stride, n, stride}; }
     uint64_t operator[](size_t i) const { return list(i, 1)[0]; }
+};
+
+// Exact 2-bit ACGT sequence deduplicator for Pass-1 decoy pre-registration (zero false hits).
+class SeqSeenCache {
+    static constexpr size_t N_SLOTS = 1ULL << 18; // 262,144 * 64 B = 16 MiB
+    static constexpr size_t MAX_BP = 62 * 4;      // 248 bp
+    struct alignas(64) Line {
+        std::atomic_flag busy = ATOMIC_FLAG_INIT;
+        uint8_t len = 0;
+        std::array<uint8_t, 62> packed{};
+    };
+    std::unique_ptr<Line[]> lines;
+public:
+    void init() { lines.reset(new Line[N_SLOTS]); }
+    void clear() { lines.reset(); }
+    bool active() const noexcept { return bool(lines); }
+
+    bool seen_or_insert_exact_upper_acgt(const std::string& c_s, uint64_t hash_hint) noexcept {
+        if (!lines || c_s.empty() || c_s.size() > MAX_BP) return false;
+        std::array<uint8_t, 62> buf{};
+        for (size_t i = 0; i < c_s.size(); ++i) {
+            uint8_t code = 4;
+            switch (c_s[i]) {
+                case 'A': code = 0; break;
+                case 'C': code = 1; break;
+                case 'G': code = 2; break;
+                case 'T': code = 3; break;
+                default: return false; // mixed-case or N/U: always compute decoy without caching
+            }
+            buf[i >> 2] |= uint8_t(code << ((i & 3U) * 2U));
+        }
+        const size_t nbytes = (c_s.size() + 3U) >> 2;
+        Line& slot = lines[size_t(mix64(hash_hint)) & (N_SLOTS - 1U)];
+        if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+        const bool match = (slot.len == uint8_t(c_s.size())) && (std::memcmp(slot.packed.data(), buf.data(), nbytes) == 0);
+        if (!match) {
+            slot.len = uint8_t(c_s.size());
+            std::memcpy(slot.packed.data(), buf.data(), nbytes);
+        }
+        slot.busy.clear(std::memory_order_release);
+        return match;
+    }
 };
 
 // The aligner borrows the lists until it finishes this read. New lists may
@@ -100,15 +167,24 @@ struct ColdLists {
 class ReadSchedule {
     static constexpr unsigned half = std::numeric_limits<uint32_t>::digits / 2;
     static constexpr size_t radix = size_t(1) << half;
+    static constexpr size_t MEM_CHUNK = 1ULL << 20; // 4 MiB per auto-draining chunk
     std::vector<uint32_t> key, active;
+    std::deque<std::vector<uint32_t>> mem_chunks;
+    size_t mem_base_idx = 0;
     size_t bound = 0, length = 0, cursor = 0, colors = 0;
     int fd = -1;
 public:
     ReadSchedule() = default;
     ReadSchedule(const ReadSchedule&) = delete;
     ~ReadSchedule() { if (fd >= 0) ::close(fd); }
-    void reset() { if (fd >= 0) { ::close(fd); fd = -1; } length = cursor = 0; colors = 0; std::vector<uint32_t>().swap(key); std::vector<uint32_t>().swap(active); }
-    bool ready() const { return fd >= 0; }
+    void reset() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+        length = cursor = mem_base_idx = 0; colors = 0;
+        std::vector<uint32_t>().swap(key);
+        std::vector<uint32_t>().swap(active);
+        mem_chunks.clear(); mem_chunks.shrink_to_fit();
+    }
+    bool ready() const { return !mem_chunks.empty() || fd >= 0; }
     size_t slots(size_t bytes_per_slot) const {
         // Do not spend more on the schedule than its two temporary arrays.
         return std::min(colors, length * 2 * sizeof(uint32_t) / bytes_per_slot);
@@ -124,9 +200,9 @@ public:
         const size_t at = key.size(); key.resize(at + n);
         return key.data() + at;
     }
-    void build(const std::string& prefix, int nt, size_t defer_gap = 0) {
+    void build(const std::string& prefix, int nt, size_t defer_gap = 0, bool keep_in_memory = false) {
         (void)nt;
-        if (key.empty() || prefix.empty()) { std::vector<uint32_t>().swap(key); return; }
+        if (key.empty() || (!keep_in_memory && prefix.empty())) { std::vector<uint32_t>().swap(key); return; }
         const size_t n = key.size();
         // Stable radix pass by upper half; then each bucket owns disjoint
         // addresses and can build next-occurrence links independently.
@@ -176,6 +252,26 @@ public:
             }
         }
         std::vector<uint32_t>().swap(key);
+        if (keep_in_memory) {
+            if (colors > 0) {
+                mem_chunks.clear();
+                mem_base_idx = 0;
+                const size_t n_ch = (n + MEM_CHUNK - 1ULL) / MEM_CHUNK;
+                for (size_t ci = n_ch; ci > 0; --ci) {
+                    const size_t a = (ci - 1ULL) * MEM_CHUNK;
+                    const size_t z = std::min(MEM_CHUNK, n - a);
+                    mem_chunks.emplace_front(slot.begin() + a, slot.begin() + a + z);
+                    slot.resize(a);
+                    if ((ci & 15ULL) == 0ULL) slot.shrink_to_fit();
+                }
+                length = n;
+            }
+            std::vector<uint32_t>().swap(slot);
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
+            return;
+        }
         std::string name = prefix + ".reuse.XXXXXX";
         fd = ::mkstemp(name.data());
         if (fd < 0) return;
@@ -194,6 +290,24 @@ public:
     // of the slot number attached to the corresponding FASTQ record.
     const uint32_t* take(size_t n) {
         if (!ready() || n > length - cursor) return nullptr;
+        if (!mem_chunks.empty()) {
+            active.resize(n);
+            size_t rem = n, dst = 0, cur = cursor;
+            while (rem > 0 && !mem_chunks.empty()) {
+                const size_t off = cur - mem_base_idx;
+                const auto& front = mem_chunks.front();
+                const size_t avail = front.size() - off;
+                const size_t cp = std::min(rem, avail);
+                std::memcpy(active.data() + dst, front.data() + off, cp * sizeof(uint32_t));
+                dst += cp; cur += cp; rem -= cp;
+                if (off + cp == front.size()) {
+                    mem_base_idx += front.size();
+                    mem_chunks.pop_front();
+                }
+            }
+            cursor += n;
+            return active.data();
+        }
         active.resize(n);
         if (!index_read(fd, cursor * sizeof(uint32_t), active.data(), n * sizeof(uint32_t)))
             throw std::runtime_error("Cannot read temporary read schedule");
@@ -465,6 +579,156 @@ class SeedProjection {
     std::vector<uint32_t> prefix;
     std::vector<uint16_t> tag;
     unsigned shift = 0;
+
+    // Zero-scratch popcount-rank DirectV4 projection state (used whenever idx.v4 != nullptr)
+    bool is_v4_mode = false;
+    bool v4_built = false;
+    bool v4_include_decoys = false;
+    SeqSeenCache v4_seen;
+    std::vector<uint64_t> v4_wanted;      // padded to multiple of 8 words (512-bit cache lines)
+    std::vector<uint32_t> v4_super_rank;  // cumulative popcount at each 512-bit block
+    std::vector<uint32_t> v4_post_off;    // length N_want + 1 (primary postings <= 537M << 4.29B)
+    std::vector<uint16_t> v4_fwd_cnt;     // length N_want
+    uint32_t v4_n_want = 0;
+
+    static inline uint64_t v4_fnv1a(const std::string& s) noexcept {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (char c : s) { h ^= uint8_t(c); h *= 0x100000001b3ULL; }
+        return h;
+    }
+    static inline std::string v4_rc_dna_canon(const std::string& s) {
+        std::string rc(s.size(), 'N');
+        for (size_t i = 0; i < s.size(); ++i) {
+            switch (s[s.size() - 1 - i]) {
+                case 'A': case 'a': rc[i] = 'T'; break;
+                case 'C': case 'c': rc[i] = 'G'; break;
+                case 'G': case 'g': rc[i] = 'C'; break;
+                case 'T': case 't': case 'U': case 'u': rc[i] = 'A'; break;
+                default: rc[i] = 'N'; break;
+            }
+        }
+        return rc;
+    }
+    inline uint32_t v4_orbit_rank(uint32_t id) const noexcept {
+        const size_t w = id >> 6;
+        const size_t sb = w >> 3;
+        uint32_t r = v4_super_rank[sb];
+        for (size_t j = (sb << 3); j < w; ++j) r += uint32_t(std::popcount(v4_wanted[j]));
+        r += uint32_t(std::popcount(v4_wanted[w] & ((1ULL << (id & 63U)) - 1ULL)));
+        return r;
+    }
+    inline void v4_mark_syncs(const Syncmers& fwd) noexcept {
+        const auto* v4 = idx.v4.get();
+        for (const auto& kv : fwd) {
+            const uint32_t id = v4->orbit_id_msb(kv.second);
+            if (!v4->is_primary_present(id)) continue;
+            uint64_t* wp = &v4_wanted[id >> 6];
+            const uint64_t bit = 1ULL << (id & 63U);
+            if (!(__atomic_load_n(wp, __ATOMIC_RELAXED) & bit))
+                __atomic_fetch_or(wp, bit, __ATOMIC_RELAXED);
+        }
+    }
+    void v4_observe_str_raw(const std::string& s, std::vector<uint8_t>& codes, Syncmers& fwd, Syncmers& rev) {
+        if (s.size() < size_t(idx.k)) return;
+        codes.resize(s.size());
+        for (size_t i = 0; i < s.size(); ++i) codes[i] = base2bit(s[i]);
+        extract(codes.data(), uint32_t(s.size()), fwd, rev);
+        v4_mark_syncs(fwd);
+    }
+    // The bitmap is read at random, a few hundred million times: large pages spare most of the address lookups.
+    void v4_clear_wanted(size_t words) {
+        std::vector<uint64_t>().swap(v4_wanted);
+        v4_wanted.reserve(words);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        const uintptr_t large = uintptr_t(1) << 21, from = (uintptr_t(v4_wanted.data()) + large - 1) & ~(large - 1), to = uintptr_t(v4_wanted.data() + words) & ~(large - 1);
+        if (to > from) madvise(reinterpret_cast<void*>(from), to - from, MADV_HUGEPAGE);
+#endif
+        v4_wanted.assign(words, 0ULL);
+    }
+    bool v4_build_table(int nt, bool all_present) {
+        v4_seen.clear();
+        const auto* v4 = idx.v4.get();
+        if (!v4) return false;
+        const size_t n_words = v4->present_words;
+        const size_t padded_words = (n_words + 7ULL) & ~7ULL;
+        if (all_present) {
+            v4_clear_wanted(padded_words);
+            std::memcpy(v4_wanted.data(), v4->present_orbits, n_words * sizeof(uint64_t));
+        }
+        const size_t n_sb = padded_words >> 3;
+        v4_super_rank.resize(n_sb + 1);
+        uint32_t acc = 0;
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            v4_super_rank[sb] = acc;
+            for (size_t j = 0; j < 8; ++j) acc += uint32_t(std::popcount(v4_wanted[sb * 8 + j]));
+        }
+        v4_super_rank[n_sb] = acc;
+        v4_n_want = acc;
+        if (v4_n_want == 0) {
+            v4_post_off.assign(1, 0U);
+            v4_built = true;
+            idx.release_resident();
+            return true;
+        }
+        v4_fwd_cnt.assign(v4_n_want, 0U);
+        std::vector<uint16_t> rev_cnt(v4_n_want, 0U);
+        const uint64_t* w_ptr = v4_wanted.data();
+        const auto ahead = [&](uint32_t id) { __builtin_prefetch(w_ptr + (id >> 6), 0, 1); __builtin_prefetch(v4_super_rank.data() + (id >> 9), 0, 1); };
+
+        // Pass A: Exact per-strand count over wanted orbits (zero dynamic vector allocations!)
+        v4->scan_stripes(idx.genome, nt, true, ahead, [&](int, uint32_t id, bool is_rev, uint64_t, uint64_t) {
+            if ((w_ptr[id >> 6] >> (id & 63U)) & 1ULL) {
+                const uint32_t r = v4_orbit_rank(id);
+                if (!is_rev) __atomic_fetch_add(&v4_fwd_cnt[r], uint16_t(1), __ATOMIC_RELAXED);
+                else __atomic_fetch_add(&rev_cnt[r], uint16_t(1), __ATOMIC_RELAXED);
+            }
+        });
+
+        v4_post_off.resize(size_t(v4_n_want) + 1ULL);
+        uint64_t tot_posts = 0;
+        for (uint32_t r = 0; r < v4_n_want; ++r) {
+            v4_post_off[r] = uint32_t(tot_posts);
+            tot_posts += uint64_t(v4_fwd_cnt[r]) + uint64_t(rev_cnt[r]);
+        }
+        if (tot_posts > UINT32_MAX) throw std::overflow_error("DirectProjection postings exceed 32-bit offset");
+        v4_post_off[v4_n_want] = uint32_t(tot_posts);
+
+        // Pass B: Direct lock-free scatter into Coordinates (forward up from post_off[r], reverse down from post_off[r+1]-1)
+        positions.allocate(size_t(tot_posts), v4->meta.pos_bytes);
+        std::fill(v4_fwd_cnt.begin(), v4_fwd_cnt.end(), uint16_t(0));
+        std::fill(rev_cnt.begin(), rev_cnt.end(), uint16_t(0));
+
+        v4->scan_stripes(idx.genome, nt, true, ahead, [&](int, uint32_t id, bool is_rev, uint64_t, uint64_t pos) {
+            if ((w_ptr[id >> 6] >> (id & 63U)) & 1ULL) {
+                const uint32_t r = v4_orbit_rank(id);
+                uint32_t out_i = 0;
+                if (!is_rev) {
+                    const uint16_t k_i = __atomic_fetch_add(&v4_fwd_cnt[r], uint16_t(1), __ATOMIC_RELAXED);
+                    out_i = v4_post_off[r] + k_i;
+                } else {
+                    const uint16_t k_i = __atomic_fetch_add(&rev_cnt[r], uint16_t(1), __ATOMIC_RELAXED);
+                    out_i = v4_post_off[r + 1] - 1U - k_i;
+                }
+                positions.put_one(size_t(out_i), pos);
+            }
+        });
+        std::vector<uint16_t>().swap(rev_cnt);
+
+        // Sort each strand's <= 256 positions into exact ascending genomic order (1t == 4t == 16t bit-exact!)
+        #pragma omp parallel for num_threads(nt) schedule(static, 256)
+        for (uint32_t r = 0; r < v4_n_want; ++r) {
+            const size_t p0 = size_t(v4_post_off[r]), p1 = size_t(v4_post_off[r + 1]);
+            const size_t f = v4_fwd_cnt[r], b = (p1 - p0) - f;
+            if (f > 1) positions.sort_small_range(p0, f);
+            if (b > 1) positions.sort_small_range(p0 + f, b);
+        }
+        v4_built = true;
+        idx.release_resident();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+        return true;
+    }
     // Original hash bucket -> interval of positions, stored in Elias-Fano
     // form. Low bits are packed consecutively; the i-th one bit stores the
     // high part plus i. Every word of the high bitmap can be skipped by a
@@ -665,11 +929,25 @@ class SeedProjection {
 public:
     explicit SeedProjection(const Index& index) : idx(index) {}
     void activate(uint64_t first, uint64_t last) { windows.activate(first, last); }
-    bool begin(int nt, const std::string& path = {}) {
+    bool is_direct_v4() const noexcept { return is_v4_mode; }
+    bool has_decoys() const noexcept { return !is_v4_mode || v4_include_decoys; }
+    bool has_repeat_tiles() const noexcept {
+        return is_v4_mode ? (idx.v4 && idx.v4->hv_tiles != nullptr && idx.v4->n_hv_tiles > 0) : !repeats.empty();
+    }
+
+    bool begin(int nt, const std::string& path = {}, bool include_decoys = false) {
         prefix_path = path;
 #if VERNIER_HAS_X86_SIMD
         index_subwords();
 #endif
+        if (idx.v4) {
+            is_v4_mode = true;
+            v4_include_decoys = include_decoys;
+            const size_t padded_words = (idx.v4->present_words + 7ULL) & ~7ULL;
+            v4_clear_wanted(padded_words);
+            if (include_decoys) v4_seen.init();
+            return true;
+        }
         const unsigned bits = unsigned(2 * idx.k);
         bin_bits = std::max<unsigned>(bits > 32 ? bits - 32 : 0U, std::bit_width(unsigned(nt - 1)));
         if (bin_bits > bits) return false;
@@ -683,8 +961,9 @@ public:
         return true;
     }
 
-    bool merge(int nt) { PacketTeam team(nt, true); return merge(team); }
+    bool merge(int nt) { if (is_v4_mode) return true; PacketTeam team(nt, true); return merge(team); }
     bool merge(PacketTeam& team) {
+        if (is_v4_mode) return true;
         team.ranges(bins.size(), [&](size_t, size_t first, size_t last) {
             for (size_t i = first; i < last; ++i) {
             auto& bin = bins[i];
@@ -720,6 +999,20 @@ public:
     void observe(const std::string& s, size_t tid, uint64_t window = shared) {
         thread_local std::vector<uint8_t> codes;
         thread_local std::vector<std::pair<uint32_t, uint64_t>> fwd, rev;
+        if (is_v4_mode) {
+            if (s.size() < size_t(idx.k)) return;
+            v4_observe_str_raw(s, codes, fwd, rev);
+            if (v4_include_decoys) {
+                std::string rc_s = v4_rc_dna_canon(s);
+                const std::string& c_s = (s < rc_s) ? s : rc_s;
+                const uint64_t h = v4_fnv1a(c_s);
+                if (!v4_seen.seen_or_insert_exact_upper_acgt(c_s, h)) {
+                    std::string shuf = eulerian_dinuc_shuffle(c_s, 99991ULL + h);
+                    v4_observe_str_raw(shuf, codes, fwd, rev);
+                }
+            }
+            return;
+        }
         codes.resize(s.size());
         for (size_t i = 0; i < s.size(); ++i) codes[i] = base2bit(s[i]);
         extract(codes.data(), uint32_t(s.size()), fwd, rev);
@@ -729,6 +1022,43 @@ public:
             const uint32_t high = uint32_t(key >> bin_bits);
             in[(key ^ high) & (in.size() - 1)].push_back({high, (window && window < shared) ? uint32_t(window) : shared});
         }
+    }
+
+    // Observe calibration pilot + pilot decoys (both 1337ULL^h and 99991ULL+h) and extra voter sequences.
+    void observe_calibration_set(const std::vector<std::string>& seqs) {
+        if (!is_v4_mode) return;
+        std::vector<uint8_t> codes;
+        Syncmers fwd, rev;
+        for (const auto& s : seqs) {
+            if (s.size() < size_t(idx.k)) continue;
+            v4_observe_str_raw(s, codes, fwd, rev);
+            std::string rc_s = v4_rc_dna_canon(s);
+            const std::string& c_s = (s < rc_s) ? s : rc_s;
+            const uint64_t h = v4_fnv1a(c_s);
+            std::string sh1 = eulerian_dinuc_shuffle(c_s, 1337ULL ^ h);
+            v4_observe_str_raw(sh1, codes, fwd, rev);
+            std::string sh2 = eulerian_dinuc_shuffle(c_s, 99991ULL + h);
+            v4_observe_str_raw(sh2, codes, fwd, rev);
+        }
+    }
+
+    void observe_raw_only(const std::string& s) {
+        if (!is_v4_mode || s.size() < size_t(idx.k)) return;
+        thread_local std::vector<uint8_t> codes;
+        thread_local Syncmers fwd, rev;
+        v4_observe_str_raw(s, codes, fwd, rev);
+    }
+
+    bool build_all_v4(int nt = 1) {
+        if (!idx.v4) return false;
+        if (!is_v4_mode) {
+#if VERNIER_HAS_X86_SIMD
+            index_subwords();
+#endif
+            is_v4_mode = true;
+        }
+        v4_include_decoys = true;
+        return v4_build_table(nt, true);
     }
 
     // Keep every matching fingerprint on both strands. Collisions waste
@@ -757,6 +1087,7 @@ public:
     // in order. Only a complete word verified against the genome can enter.
     bool build(int nt = 1) {
         check();
+        if (is_v4_mode) return v4_build_table(nt, false);
         if (!merge(nt) || !dictionary(nt)) return false;
         select_lists(nt);
         struct Copy { uint32_t first, n; };
@@ -973,8 +1304,27 @@ public:
             if (r == word) hits[1] = {out, n, width()};
         }
     }
-    void prefetch(uint64_t key) const { __builtin_prefetch(&start[order(key) >> low], 0, 1); }
+    void prefetch(uint64_t key) const {
+        if (is_v4_mode) {
+            if (v4_wanted.empty()) return;
+            const uint32_t id = idx.v4->orbit_id_msb(key);
+            __builtin_prefetch(&v4_wanted[id >> 6], 0, 1);
+            return;
+        }
+        __builtin_prefetch(&start[order(key) >> low], 0, 1);
+    }
     void lookup(uint64_t k, uint64_t r, ColdLists& late, PostingList (&hits)[2]) const {
+        if (is_v4_mode) {
+            if (!v4_built || k == r || !idx.v4->valid_msb(k)) return;
+            const uint32_t id = idx.v4->orbit_id_msb(k);
+            if (!((v4_wanted[id >> 6] >> (id & 63U)) & 1ULL)) return;
+            const uint32_t rnk = v4_orbit_rank(id);
+            const size_t p0 = size_t(v4_post_off[rnk]), p1 = size_t(v4_post_off[rnk + 1]);
+            const uint32_t f = v4_fwd_cnt[rnk], b = uint32_t((p1 - p0) - f);
+            if (f) hits[k > r] = positions.list(p0, f);
+            if (b) hits[k <= r] = positions.list(p0 + f, b);
+            return;
+        }
         const uint64_t q = std::min(k, r);
         const size_t id = find(q);
         if (id == table.size()) {
@@ -989,17 +1339,24 @@ public:
         if (k == r) hits[1] = hits[0];
     }
     uint64_t repeat_position(size_t i) const { return repeated.allocated() ? repeated[i] : idx.hv_posting(i); }
-    bool reverse(size_t pos) const { return (repeats[pos / tile_size].reverse >> (pos % tile_size)) & 1U; }
-    bool clear(size_t pos) const { return (repeats[pos / tile_size].clear >> (pos % tile_size)) & 1U; }
+    bool reverse(size_t pos) const {
+        const auto* rt = is_v4_mode ? reinterpret_cast<const RepeatTile*>(idx.v4->hv_tiles) : repeats.data();
+        return (rt[pos / tile_size].reverse >> (pos % tile_size)) & 1U;
+    }
+    bool clear(size_t pos) const {
+        const auto* rt = is_v4_mode ? reinterpret_cast<const RepeatTile*>(idx.v4->hv_tiles) : repeats.data();
+        return (rt[pos / tile_size].clear >> (pos % tile_size)) & 1U;
+    }
     // Only test tile endpoints inside this list. Equality past the first
     // 32 bases uses the full reference, exactly as in the final bisection.
     template<class Before>
     void narrow(uint64_t& lo, uint64_t& hi, uint64_t first, uint32_t m, Before before) const {
         if (lo >= hi) return;
+        const auto* rt = is_v4_mode ? reinterpret_cast<const RepeatTile*>(idx.v4->hv_tiles) : repeats.data();
         size_t a = lo / tile_size, b = (hi - 1) / tile_size;
         while (a < b) {
             const size_t mid = a + (b - a) / 2;
-            const uint64_t v = repeats[mid].suffix;
+            const uint64_t v = rt[mid].suffix;
             if (v < first || (v == first && m > 32 && before((mid + 1) * tile_size - 1))) a = mid + 1;
             else b = mid;
         }
@@ -1009,12 +1366,14 @@ public:
     }
     size_t frequent_id(uint64_t key) const {
         const size_t groups = idx.hv_keys.size();
+        if (is_v4_mode) return idx.v4->find_hv(key, idx.hv_keys.data(), groups);
         if (frequent.empty()) return groups;
         size_t j = mix64(key) & (frequent.size() - 1);
         while (frequent[j] != groups && idx.hv_keys[frequent[j]] != key) j = (j + 1) & (frequent.size() - 1);
         return frequent[j];
     }
     std::pair<uint32_t, uint32_t> pair_range(uint64_t key) const {
+        if (is_v4_mode) return idx.v4->iso.find32(key);
         if (prefix.empty()) return {};
         const size_t b = shift == 64 ? 0 : key >> shift;
         for (size_t i = prefix[b]; i < prefix[b + 1]; ++i) if (tag[i] == uint16_t(key)) {
@@ -1029,6 +1388,11 @@ public:
         return {};
     }
     bool pair_positions(uint32_t lo, uint32_t hi, uint64_t* out) const {
+        if (is_v4_mode) {
+            if (hi < lo || hi > idx.v4->iso.pos_lo.size()) { fail(); return false; }
+            for (uint32_t i = lo; i < hi; ++i) out[i - lo] = idx.v4->iso.position_at(i);
+            return true;
+        }
         return read(idx.l2_vals, lo, hi - lo, out);
     }
 };

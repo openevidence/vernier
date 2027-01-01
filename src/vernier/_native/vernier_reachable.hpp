@@ -22,7 +22,8 @@ struct ReachablePairs {
         keys.push_back(ref.l2_keys[i]);starts.push_back(U(positions.size()));
         for(size_t a=ref.l2_off[i];a<ref.l2_off[i+1];++a)positions.push_back(U(ref.l2_vals[a]));
     }
-    template<class Index>void build(const Index& idx,const CentreRanks& ranks){
+    template<class Index>void build(const Index& idx,const CentreRanks& ranks,int nt){
+        nt=std::max(1,nt);
         const size_t n=idx.l2_keys.size();
         // On small references the entire pair table is smaller than even
         // one rank-domain bit set. Storing it verbatim is also always exact.
@@ -34,7 +35,7 @@ struct ReachablePairs {
         auto rank=[&](U x){return size_t(ranks.id(CentreRanks::reverse_pairs(x)))*2+(x>reverse(x));};
         auto valid=[&](U x){return ranks.valid(CentreRanks::reverse_pairs(x));};
         std::vector<uint8_t> frequency(2ULL*ranks.size());
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(static)
         for(size_t i=0;i<idx.fp_arr.size();++i){
             const U p=idx.post_off[i],m=idx.post_off[i+1]-p;
             U x=U(g.get_kmer(idx.postings32[p],16));
@@ -50,7 +51,7 @@ struct ReachablePairs {
         std::vector<O> middle(n),by_prefix(n);
         std::vector<U> offsets(buckets+1);
         std::atomic<bool> invalid{false};
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(static)
         for(size_t i=0;i<n;++i){
             U p=U(idx.l2_vals[idx.l2_off[i]]),x=U(g.get_kmer(p,16));bool found=false;
             for(O q=O(p)+8;q<=O(p)+48&&q+16<=g.total_len;++q){
@@ -64,8 +65,8 @@ struct ReachablePairs {
         std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
         for(O v:middle)by_prefix[--offsets[v>>(64-bits)]]=v;
         std::vector<O>().swap(middle);
-        std::vector<std::vector<O>> slots(size_t(std::max(1,omp_get_max_threads())));
-        #pragma omp parallel for schedule(dynamic,8192)
+        std::vector<std::vector<O>> slots(static_cast<size_t>(nt));
+        #pragma omp parallel for num_threads(nt) schedule(dynamic,8192)
         for(O value=0;value<=UINT32_MAX;++value){
             const U y=U(value);if(!valid(y))continue;
             const O bits_y=mix64(y);const U b=U(bits_y>>(64-bits));

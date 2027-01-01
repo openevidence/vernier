@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 _LAZY_EXPORTS = {
     "ChemistrySpec": (".chemistry", "ChemistrySpec"),
@@ -21,6 +21,8 @@ _LAZY_EXPORTS = {
     "read_pbx": ("._pbx", "read_pbx"),
     "load_pbx": ("._pbx", "load_pbx"),
     "write_pbx": ("._pbx", "write_pbx"),
+    "read_sidecar": ("._sidecar", "read_sidecar"),
+    "Sidecar": ("._sidecar", "Sidecar"),
     "is_pbx_source": ("._pbx", "is_pbx_source"),
     "PbxReader": ("._pbx", "PbxReader"),
     "PbxError": ("._pbx", "PbxError"),
@@ -46,6 +48,8 @@ __all__ = [
     "load_pbx",
     "write_pbx",
     "is_pbx_source",
+    "read_sidecar",
+    "Sidecar",
     "PbxReader",
     "PbxError",
     "VernierGPUAccelerator",

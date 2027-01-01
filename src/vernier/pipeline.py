@@ -12,6 +12,8 @@ from . import __version__
 from .provenance import build_provenance, hash_index_sources
 from .seqspec_io import export_seqspec, load_seqspec
 
+SIDECAR_MIN_UMIS = 10.0  # a barcode with fewer, and no cell, has no rows in a sidecar's tables by cell
+
 
 def _flatten_input_paths(fastq_paths) -> list[str | Path]:
     if isinstance(fastq_paths, (str, Path)):
@@ -188,8 +190,16 @@ class Vernier:
         emit_shards: str | Path | None = None,
         layout_from: str | Path | dict | None = None,
         allow_unbarcoded: bool = False,
+        save_sidecar: str | Path | None = None,
+        sidecar_min_umis: float = SIDECAR_MIN_UMIS,
     ):
-        """End-to-end zero-flag native C++20/OpenMP mapping and quantification returning an ambient-preserving AnnData."""
+        """End-to-end zero-flag native C++20/OpenMP mapping and quantification returning an ambient-preserving AnnData.
+
+        save_sidecar: also write `<save_sidecar>.sidecar` (see `vernier.read_sidecar`): splice junctions and 3' ends by cell,
+        counts of molecules that name one gene alone, and what lies outside of genes. The matrix is the same with and without
+        it. Barcodes with fewer than `sidecar_min_umis` molecules that are no cells are left out of its tables by cell (0:
+        keep all). With `emit_shards` any value asks for the lane's companion, always `<shard>.vsc` beside `<shard>.vsh`.
+        """
         strand_map = {"auto": 99, "forward": 1, "reverse": -1, "unstranded": 0}
         if protocol_strand not in strand_map:
             raise ValueError(f"Unknown protocol_strand={protocol_strand!r}")
@@ -249,6 +259,7 @@ class Vernier:
             exp_fqs = [sra_path] if is_sra else ([r1_list[0], r2_list[0]] if is_paired else [fq_list[0]])
             export_seqspec(chem, exp_fqs, export_seqspec_path)
         import_output_libraries_early()
+        self.index.want_sidecar(save_sidecar is not None, sidecar_min_umis)
         genes_meta, txs_meta = None, None  # read from the index once mapping is done
 
         canonical_layout = json.dumps({
@@ -300,6 +311,8 @@ class Vernier:
                 )
                 if emit_shards is not None:
                     map_stats["vernier_chemistry"] = chem.to_dict()
+                    if save_sidecar is not None:
+                        map_stats["sidecar_shard_path"] = str(shard_companion(emit_shards))
                     return map_stats
             else:
                 adata, map_stats = self.index.map_and_quantify_paired_native(
@@ -370,7 +383,18 @@ class Vernier:
         )
         adata.uns["vernier_provenance"] = prov
         adata.uns["vernier"] = {"provenance_sha256": prov["provenance_sha256"], "version": __version__}
+        if save_sidecar is not None:
+            self._write_sidecar(save_sidecar, adata)
         return adata
+
+    def _write_sidecar(self, prefix: str | Path, adata) -> Path:
+        from ._sidecar import _native_tables, write_sidecar
+        info, tables = _native_tables(self.index)
+        prov = adata.uns["vernier_provenance"]
+        return write_sidecar(
+            prefix, info, tables, barcodes=adata.obs_names, gene_ids=adata.var_names, n_threads=self.n_threads,
+            extra={"vernier_version": __version__, "index_sha256": prov["index_sha256"], "counts_sha256": prov["counts_sha256"]},
+        )
 
     def merge_shards(
         self,
@@ -378,8 +402,19 @@ class Vernier:
         *,
         whitelist: set[str] | None = None,
         compute_isoforms: bool = False,
+        save_sidecar: str | Path | None = None,
+        sidecar_min_umis: float = SIDECAR_MIN_UMIS,
     ):
-        """Merge raw unfiltered .vsh shards and run UMI dedup, EM quantification, and cell calling once globally."""
+        """Merge raw unfiltered .vsh shards and run UMI dedup, EM quantification, and cell calling once globally.
+
+        save_sidecar: also write `<save_sidecar>.sidecar`, as `map_and_quantify` does. Every `<shard>.vsh` needs its
+        `<shard>.vsc` beside it. A molecule seen in several lanes counts once.
+        """
+        if save_sidecar is not None:
+            missing = [str(shard_companion(s)) for s in shard_paths if not shard_companion(s).is_file()]
+            if missing:
+                raise FileNotFoundError(f"save_sidecar needs the companion of every lane; map each with --save-sidecar. Missing: {', '.join(missing)}")
+        self.index.want_sidecar(save_sidecar is not None, sidecar_min_umis)
         genes_meta, txs_meta = self.index.load_gene_and_tx_metadata()
         adata, stats = self.index.merge_shards_native(
             shard_paths,
@@ -413,7 +448,15 @@ class Vernier:
         )
         adata.uns["vernier_provenance"] = prov
         adata.uns["vernier"] = {"provenance_sha256": prov["provenance_sha256"], "version": __version__}
+        if save_sidecar is not None:
+            self._write_sidecar(save_sidecar, adata)
         return adata
+
+
+def shard_companion(shard: str | Path) -> Path:
+    """The sidecar of one lane, beside its .vsh."""
+    p = str(shard)
+    return Path((p[:-4] if p.endswith(".vsh") and len(p) > 4 else p) + ".vsc")
 
 
 def map(
@@ -433,6 +476,8 @@ def map(
     emit_shards: str | Path | None = None,
     layout_from: str | Path | dict | None = None,
     allow_unbarcoded: bool = False,
+    save_sidecar: str | Path | None = None,
+    sidecar_min_umis: float = SIDECAR_MIN_UMIS,
 ):
     """Top-level convenience wrapper: map FASTQ(s) or local .sra directly with a loaded or path index."""
     v = index if isinstance(index, Vernier) else Vernier.load_index(index, n_threads=threads)
@@ -450,6 +495,8 @@ def map(
         emit_shards=emit_shards,
         layout_from=layout_from,
         allow_unbarcoded=allow_unbarcoded,
+        save_sidecar=save_sidecar,
+        sidecar_min_umis=sidecar_min_umis,
     )
 
 
@@ -461,10 +508,12 @@ def merge(
     threads: int = 0,
     whitelist: set[str] | None = None,
     compute_isoforms: bool = False,
+    save_sidecar: str | Path | None = None,
+    sidecar_min_umis: float = SIDECAR_MIN_UMIS,
 ):
     """Merge raw unfiltered .vsh shards into a globally quantified AnnData (optionally saving to `output`)."""
     v = index if isinstance(index, Vernier) else Vernier.load_index(index, n_threads=threads)
-    adata = v.merge_shards(shard_paths, whitelist=whitelist, compute_isoforms=compute_isoforms)
+    adata = v.merge_shards(shard_paths, whitelist=whitelist, compute_isoforms=compute_isoforms, save_sidecar=save_sidecar, sidecar_min_umis=sidecar_min_umis)
     if output is not None:
         iso_mat = adata.uns.pop("vernier_isoform_matrix", None)
         tx_ids = adata.uns.pop("vernier_tx_ids", None)
